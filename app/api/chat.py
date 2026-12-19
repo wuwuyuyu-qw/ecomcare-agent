@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.graph import runtime
+from app.core.rate_limit import enforce_rate_limit
 from app.core.auth import Principal, require_principal, require_conversation_owner
 from app.schemas.chat import ChatRequest
 
@@ -28,7 +29,7 @@ def _sse_error(message: str) -> Iterator[str]:
     yield _sse({"message": message})
 
 
-@router.post("/api/chat")
+@router.post("/api/chat", dependencies=[Depends(enforce_rate_limit)])
 async def chat(req: ChatRequest, principal: Principal = Depends(require_principal)):
     if req.conversation_id is not None:
         await require_conversation_owner(req.conversation_id, principal)

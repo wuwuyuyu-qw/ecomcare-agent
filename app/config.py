@@ -73,6 +73,17 @@ class Settings(BaseSettings):
     conversation_lock_ttl_seconds: float = Field(default=30.0, ge=5.0, le=300.0)  # 租约 TTL,超时自动释放
     conversation_lock_renew_interval_seconds: float = Field(default=10.0, ge=1.0, le=100.0)  # Watchdog 续约间隔
     conversation_lock_key_prefix: str = "ecomcare:conv_lock:"
+    rate_limit_enabled: bool = False
+    rate_limit_user_rpm: int = Field(default=30, ge=1, le=10000)
+    rate_limit_global_rpm: int = Field(default=300, ge=1, le=100000)
+    rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    rate_limit_fail_open: bool = True
+    rate_limit_key_prefix: str = "ecomcare:rl:"
+    cache_enabled: bool = False
+    embedding_cache_ttl_seconds: int = Field(default=86400, ge=60, le=604800)
+    rag_cache_ttl_seconds: int = Field(default=1800, ge=30, le=86400)
+    cache_max_memory_entries: int = Field(default=2048, ge=64, le=100000)
+    cache_key_prefix: str = "ecomcare:cache:"
     # ch06 意图识别模型配置(先求准:默认大模型;降级路仅种子,本章不实现运行时)
     # 意图识别、摘要各是一个模型槽位:三项留空就跟 CHAT 用同一家,
     # 想把某个用途换到别家上游(比如摘要走更便宜的托管方)才填这两组。

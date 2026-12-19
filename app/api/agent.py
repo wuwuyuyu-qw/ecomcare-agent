@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.graph import runtime
+from app.core.rate_limit import enforce_rate_limit
 from app.core.auth import Principal, require_principal, require_conversation_owner
 from app.graph.nodes import resolve_answer
 from app.schemas.agent import AgentRequest, AgentResponse, ToolCallView, ToolResultView
@@ -34,7 +35,7 @@ def _views_from_state(state):
     return calls, results
 
 
-@router.post("/api/agent", response_model=AgentResponse)
+@router.post("/api/agent", dependencies=[Depends(enforce_rate_limit)], response_model=AgentResponse)
 async def run_agent(req: AgentRequest, principal: Principal = Depends(require_principal)) -> AgentResponse:
     if req.conversation_id is not None:
         await require_conversation_owner(req.conversation_id, principal)

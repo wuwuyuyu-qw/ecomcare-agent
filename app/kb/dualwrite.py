@@ -2,7 +2,7 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
-from app.core import embeddings
+from app.core import cache, embeddings
 from app.db import repository
 from app.kb import milvus_client
 from app.kb.documents import Chunk
@@ -62,4 +62,5 @@ async def vectorize_pending(client=None, batch_size: int = 64, collection: str =
             c = client or milvus_client.get_client()
             milvus_client.flush(c, collection=collection)  # 刷盘,数据方可被 BM25 检索
         await milvus_client.acall(work_flush)
+        await cache.bump_kb_version(collection)
     return done

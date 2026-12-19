@@ -10,6 +10,7 @@ from contextlib import aclosing
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
+from app.core.rate_limit import enforce_rate_limit
 from app.core.auth import Principal, require_principal, require_conversation_owner
 from app.graph import runtime
 from app.schemas.actions import (
@@ -42,7 +43,7 @@ async def create_refund_action(req: CreateRefundRequest, principal: Principal = 
     raise HTTPException(status_code=410, detail="此直接退款入口已关闭；当前演示不执行退款，写入服务完善后再开放")
 
 
-@router.post("/api/actions/resume")
+@router.post("/api/actions/resume", dependencies=[Depends(enforce_rate_limit)])
 async def resume_action(req: ResumeRequest, principal: Principal = Depends(require_principal)):
     """Only an owned-order selector can resume the readonly graph (SSE)."""
     await require_conversation_owner(req.conversation_id, principal)

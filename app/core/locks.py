@@ -14,10 +14,10 @@ import uuid
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from collections.abc import AsyncIterator
 from typing import Protocol
-from urllib.parse import urlsplit, urlunsplit
 
 from app.config import settings
 from app.core.execution import finish_cancellation
+from app.core.redis_client import _redact_redis_url, create_redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -176,27 +176,13 @@ class RedisConversationLock:
 _backend: ConversationLockBackend | None = None
 
 
-def _redact_redis_url(url: str) -> str:
-    """日志用脱敏:去掉 userinfo/password/query,只保留 scheme://host:port/path。"""
-    try:
-        parts = urlsplit(url)
-        netloc = parts.hostname or ""
-        if parts.port is not None:
-            netloc = f"{netloc}:{parts.port}"
-        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-    except ValueError:
-        return "<unparseable-redis-url>"
-
-
 def init_lock_backend() -> None:
     """按配置创建会话锁后端:redis_url 非空走 Redis 分布式锁,否则进程内锁。幂等。"""
     global _backend
     if _backend is not None:
         return
     if settings.redis_url:
-        from redis.asyncio import Redis  # 惰性导入:离线环境(redis_url 为空)不触碰 redis 包
-        client = Redis.from_url(settings.redis_url, decode_responses=True,
-                                socket_connect_timeout=2.0, socket_timeout=3.0)
+        client = create_redis_client()
         _backend = RedisConversationLock(
             client,
             ttl_seconds=settings.conversation_lock_ttl_seconds,

@@ -5,6 +5,7 @@
 from openai import AsyncOpenAI
 
 from app.config import settings
+from app.core import cache
 from app.core.execution import record_usage, remaining_seconds
 from app.core.vector_contract import validate_embedding_batch
 
@@ -25,6 +26,12 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
         raise ValueError("嵌入输入必须是非空文本列表")
     if not texts:
         return []
+    if settings.cache_enabled:
+        return await cache.cached_embeddings(texts, _embed_uncached)
+    return await _embed_uncached(texts)
+
+
+async def _embed_uncached(texts: list[str]) -> list[list[float]]:
     remaining = remaining_seconds()
     if remaining is not None and remaining <= 0:
         raise TimeoutError("本轮执行期限已到，未发起嵌入请求")

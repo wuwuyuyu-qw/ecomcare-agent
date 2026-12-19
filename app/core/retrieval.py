@@ -5,7 +5,7 @@
 import re
 
 from app.config import settings
-from app.core import embeddings, rerank
+from app.core import cache, embeddings, rerank
 from app.kb import milvus_client
 
 _CLAUSE = re.compile(r"[,，;；?？。]")
@@ -67,14 +67,14 @@ async def warmup_knowledge() -> bool:
     question = await milvus_client.acall(sample)
     if not isinstance(question, str) or not question.strip():
         return False
-    hits = await search_knowledge(question, strategy="bm25", top_k=1, split=False)
+    hits = await search_knowledge(question, strategy="bm25", top_k=1, split=False, use_cache=False)
     return bool(hits)
 
 
 async def search_knowledge(
     query: str, strategy: str = "hybrid_rerank", top_k: int | None = None,
     category: str | None = None, client=None, collection: str | None = None,
-    bm25_text: str | None = None, split: bool = True,
+    bm25_text: str | None = None, split: bool = True, use_cache: bool = True,
 ) -> list[dict]:
     """strategy: vector | bm25 | hybrid | hybrid_rerank。
     返回最终排序的 hit(hybrid_rerank 含 rerank_score);不做首尾组装(调用侧按需)。
@@ -95,10 +95,20 @@ async def search_knowledge(
         if len(clauses) >= 2:
             per = [await search_knowledge(c, strategy=strategy, top_k=top_k,
                                           category=category, client=client,
-                                          collection=collection, split=False)
+                                          collection=collection, split=False, use_cache=use_cache)
                    for c in clauses]
             return _merge_round_robin(per)[:top_k]
 
+    if settings.cache_enabled and use_cache and client is None:
+        return await cache.cached_retrieval(
+            collection=collection, strategy=strategy, top_k=top_k, category=category,
+            query=query, bm25_text=bt,
+            loader=lambda: _search_leaf(query, strategy, top_k, category, client, collection, bt))
+    return await _search_leaf(query, strategy, top_k, category, client, collection, bt)
+
+
+async def _search_leaf(query: str, strategy: str, top_k: int, category: str | None,
+                       client, collection: str, bt: str) -> list[dict]:
     if strategy == "bm25":
         def work():
             c = client or milvus_client.get_client()

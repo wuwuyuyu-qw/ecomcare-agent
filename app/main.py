@@ -28,7 +28,7 @@ from app.api.rageval import router as rageval_router
 from app.api.review import router as review_router
 from app.api.topics import router as topics_router
 from app.config import settings
-from app.core import locks
+from app.core import cache, locks, rate_limit
 from app.graph import runtime
 
 # 让 app.* 的 INFO 日志可见(uvicorn 默认不给 app 记录器配 INFO handler,
@@ -76,9 +76,11 @@ async def lifespan(app: FastAPI):
     tool_registry.scan_builtin()   # ch08:内置工具服务启动时登记(扫描 builtin/ 包,import 即注册)
     _check_context_budget()
     locks.init_lock_backend()      # 会话租约锁:redis_url 为空=进程内锁,非空=Redis 分布式锁
-    await runtime.init_graph()
-    app.state.graph_ready = True
     try:
+        rate_limit.init_rate_limiter()
+        cache.init_cache_backend()
+        await runtime.init_graph()
+        app.state.graph_ready = True
         yield
     finally:
         app.state.graph_ready = False
@@ -91,7 +93,8 @@ async def lifespan(app: FastAPI):
             try:
                 await asyncio.gather(embeddings.close_client(), rerank.close_client())
             finally:
-                await locks.close_lock_backend()
+                await asyncio.gather(locks.close_lock_backend(), rate_limit.close_rate_limiter(),
+                                     cache.close_cache_backend())
 
 
 def _check_context_budget() -> None:
