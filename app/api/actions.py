@@ -10,6 +10,7 @@ from contextlib import aclosing
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
+from app.config import settings
 from app.core.rate_limit import enforce_rate_limit
 from app.core.auth import Principal, require_principal, require_conversation_owner
 from app.graph import runtime
@@ -45,13 +46,14 @@ async def create_refund_action(req: CreateRefundRequest, principal: Principal = 
 
 @router.post("/api/actions/resume", dependencies=[Depends(enforce_rate_limit)])
 async def resume_action(req: ResumeRequest, principal: Principal = Depends(require_principal)):
-    """Only an owned-order selector can resume the readonly graph (SSE)."""
+    """恢复本人订单选择或受控工单确认。"""
     await require_conversation_owner(req.conversation_id, principal)
     if (req.order_id is None) == (req.confirmed is None):
         raise HTTPException(status_code=400, detail="order_id 与 confirmed 必须且只能传一个")
-    if req.confirmed is not None:
+    if req.confirmed is not None and not settings.hitl_ticket_write_enabled:
         raise HTTPException(status_code=409, detail="当前演示只支持订单选择续跑，尚未开放写入确认")
-    resume_value = req.order_id
+    resume_value = (req.order_id if req.confirmed is None else
+                    {"confirmed": req.confirmed, "confirmation_token": req.confirmation_token})
 
     async def event_stream() -> AsyncIterator[str]:
         try:
@@ -86,7 +88,9 @@ async def resume_action(req: ResumeRequest, principal: Principal = Depends(requi
             return
         except runtime.InvalidResume:
             yield "event: error\n"
-            yield _sse({"message": "恢复内容与当前暂停步骤不匹配，请重新选择自己的订单"})
+            message = ("工单确认无效或已过期，请重新核对预览" if req.confirmed is not None
+                       else "恢复内容与当前暂停步骤不匹配，请重新选择自己的订单")
+            yield _sse({"message": message})
             return
         except runtime.TurnExecutionTimeout:
             yield "event: error\n"

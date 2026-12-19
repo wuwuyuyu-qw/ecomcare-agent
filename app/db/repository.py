@@ -3,8 +3,10 @@
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
 from datetime import datetime
+from uuid import uuid4
 
 from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import IntegrityError
 
 import app.db.base as db          # 用模块属性引用,便于测试 monkeypatch async_session
 from app.config import settings
@@ -73,6 +75,45 @@ async def list_messages(conversation_id: int) -> list[Message]:
             .order_by(Message.id)
         )
         return list(result.scalars())
+
+
+class IdempotencyConflictError(ValueError):
+    pass
+
+
+async def create_ticket_idempotent(conversation_id: int, user_id: str, description: str,
+                                   ticket_type: str, idempotency_key: str,
+                                   action_digest: str) -> tuple[str, bool]:
+    if not idempotency_key or not action_digest or not user_id:
+        raise IdempotencyConflictError("缺少建单身份或操作指纹")
+
+    def replay(row):
+        if (row.conversation_id, row.user_id, row.action_digest) != (conversation_id, user_id, action_digest):
+            raise IdempotencyConflictError("幂等键与本次操作不匹配")
+        return row.ticket_no, False
+
+    lookup = select(Ticket).where(Ticket.idempotency_key == idempotency_key)
+    async with db.async_session() as s:
+        existing = await s.scalar(lookup)
+        if existing:
+            return replay(existing)
+        conv = await s.get(Conversation, conversation_id)
+        if not conv or conv.user_id != user_id:
+            raise IdempotencyConflictError("会话归属不匹配")
+        ticket_no = "T" + uuid4().hex[:24].upper()
+        s.add(Ticket(ticket_no=ticket_no, conversation_id=conversation_id, user_id=user_id,
+                     description=description, ticket_type=ticket_type,
+                     idempotency_key=idempotency_key, action_digest=action_digest))
+        conv.status = "已转人工"
+        try:
+            await s.commit()
+        except IntegrityError:
+            await s.rollback()
+            existing = await s.scalar(lookup)
+            if existing is None:
+                raise
+            return replay(existing)
+        return ticket_no, True
 
 
 async def create_ticket(conversation_id: int, description: str, ticket_type: str) -> str:
@@ -545,6 +586,10 @@ async def list_eval_runs(limit: int = 10) -> list[EvalRun]:
 
 
 # ---- ch08 工具审计 ----
+
+
+async def log_tool_audit(**fields) -> None:
+    await insert_tool_audit(**fields)
 
 
 async def insert_tool_audit(

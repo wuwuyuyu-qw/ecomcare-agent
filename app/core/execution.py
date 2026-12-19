@@ -33,6 +33,7 @@ class ExecutionScope:
     termination_reason: str = ""
     initial_context: dict = field(default_factory=dict, repr=False)
     stage_timings: list[dict] = field(default_factory=list)
+    ticket_decision: tuple | None = field(default=None, repr=False)
 
     def summary(self, prices: dict | None = None, currency: str = "CNY") -> dict:
         entries, inputs, outputs, measured, priced, cost = [], 0, 0, 0, 0, 0.0

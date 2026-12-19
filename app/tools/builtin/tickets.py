@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from langchain_core.tools import InjectedToolArg, tool
 
 from app.config import settings
+from app.core import hitl
 from app.db import repository
 from app.tools import registry
 
@@ -23,6 +24,11 @@ async def create_ticket(
     ticket_type 从 售后/投诉/咨询 中选;工单关联的会话号由系统注入,你不要传。"""
     if settings.demo_ticket_delay_seconds > 0:      # 验收 6:环境变量注入写操作超时演示
         await asyncio.sleep(settings.demo_ticket_delay_seconds)
+    write = hitl.current_write_execution()
+    if write:
+        ticket_no, created = await repository.create_ticket_idempotent(
+            conversation_id, write.user_id, description, ticket_type, write.idempotency_key, write.action_digest)
+        return {"ticket_no": ticket_no, "status": "已转人工", "idempotent_replay": not created}
     ticket_no = await repository.create_ticket(conversation_id, description, ticket_type)
     return {"ticket_no": ticket_no, "status": "已转人工"}
 

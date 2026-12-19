@@ -1143,7 +1143,7 @@
         signed_not_received: "显示签收但未收到", signed_dispute: "签收人争议",
         manual_review: "需人工复核" })[value] || value;
     }
-    function renderTicketConfirm(bubble, preview) {
+    function renderTicketConfirm(bubble, preview, conversationId, confirmationToken) {
       const intro = document.createElement("div");
       intro.className = "bubble-text";
       intro.textContent = "请确认工单信息:";
@@ -1185,7 +1185,7 @@
           try {
             await streamInto(nb, () => fetch("/api/actions/resume", {
               method: "POST", headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ conversation_id: getConversationId(), confirmed }),
+              body: JSON.stringify({ conversation_id: conversationId, confirmed, confirmation_token: confirmationToken }),
             }));
           } catch (e) {
             nb.className = "bubble error";
@@ -1374,7 +1374,7 @@
           if (structured && !textStarted && textEl) textEl.innerHTML = "";
           if (!structured) { bubble.innerHTML = ""; structured = true; }
           // ch08:中断按 kind 分发——select_order 弹订单卡,confirm_ticket 弹工单预览卡
-          if (data.kind === "confirm_ticket") renderTicketConfirm(bubble, data.preview || {});
+          if (data.kind === "confirm_ticket") renderTicketConfirm(bubble, data.preview || {}, data.conversation_id, data.confirmation_token);
           else renderOrderCards(bubble, data.orders || []);
         },
       });

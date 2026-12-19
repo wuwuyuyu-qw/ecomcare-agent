@@ -25,6 +25,7 @@ _DDL_FILES = [
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch08-ddl.sql",
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch09-ddl.sql",
     pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch10-ddl.sql",
+    pathlib.Path(__file__).resolve().parent.parent / "sql" / "ch11-hitl-idempotency.sql",
 ]
 # 删除顺序:先子表后父表;knowledge_chunks 自引用 FK 靠 FOREIGN_KEY_CHECKS=0 兜
 # ch09:low_confidence_questions 有 FK 指向 review_queue,排它前面

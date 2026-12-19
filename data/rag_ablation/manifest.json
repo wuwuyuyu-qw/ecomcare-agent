@@ -1,0 +1,17 @@
+{
+  "version": "rag-ablation-v1",
+  "scope": "独立合成规则，仅用于评测，不作为商家政策",
+  "corpus_count": 40,
+  "query_count": 80,
+  "buckets": {
+    "exact_policy": 20,
+    "semantic_paraphrase": 20,
+    "multi_intent": 16,
+    "conditional_edge": 12,
+    "unanswerable": 12
+  },
+  "sha256": {
+    "corpus.json": "99092b222b1145553ed1490341ed567fa8876fe752500b943c5a981e4f117041",
+    "queries.jsonl": "9d219291551be97265a007bfb59568267f357d89f6ccc39ebfa5fcb5f8ef62fc"
+  }
+}

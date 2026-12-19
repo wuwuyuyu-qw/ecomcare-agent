@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     subquery_max_concurrency: int = Field(default=4, ge=1, le=16)
     fast_path_routing_enabled: bool = False
     stream_progress_events_enabled: bool = False
+    hitl_ticket_write_enabled: bool = False
+    hitl_confirm_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    hitl_token_key_prefix: str = "ecomcare:hitl:"
     # ch05 图编排
     max_agent_steps: int = 6              # ReAct 环最大步数(封顶,超则兜底)
     turn_timeout_seconds: float = Field(default=120.0, gt=0, le=600)

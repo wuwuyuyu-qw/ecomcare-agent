@@ -5,7 +5,7 @@
 | 链路 | 源码入口 | 关键职责 |
 | --- | --- | --- |
 | 请求与身份 | [agent.py](../app/api/agent.py) `run_agent`、[auth.py](../app/core/auth.py) | Principal来自服务端，检查会话归属 |
-| 轮次生命周期 | [runtime.py](../app/graph/runtime.py) `_bounded_run/_prepare_scope` | 单进程会话互斥、deadline、checkpoint、取消收尾 |
+| 轮次生命周期 | [runtime.py](../app/graph/runtime.py) `_bounded_run/_prepare_scope` | 进程内互斥或 Redis 租约锁、deadline、checkpoint、取消收尾 |
 | 图组装 | [build.py](../app/graph/build.py) `_builder` | task_entry → resolve_reference → classify_intent → 分支 |
 | 物流固定流程 | [logistics.py](../app/graph/logistics.py) `extract_logistics/investigate_logistics` | 诉求提取、核验订单、查询物流、程序规则与模板答复 |
 | ReAct | [nodes.py](../app/graph/nodes.py) `main_agent/agent_tools` | 模型提出调用，结果回流ToolMessage，再生成或停止 |
@@ -21,8 +21,37 @@
 
 ## 必须解释的例外
 
-- `nodes.fetch_order` 是可信直读路径，不通过统一工具引擎。
+- `nodes.fetch_order` 先校验订单归属，缺少有效订单时中断供本人选择。直读快照后复用 `contracts.validate_result` 校验 `query_order`，通过后才写入任务事实。工具事件和数据库审计独立记录，审计失败仅告警。
 - 物流Workflow以自身授权、规则及模板完成输出，不经过通用answer_guard。
 - TaskContext在Graph层约束业务依赖；工具引擎本身不是完整任务状态机。
-- MySQL保存消息与审计，SQLite保存checkpoint和演示认证。它们不组成跨库事务；当前会话锁也不是分布式锁。
-- 已存在的工单/退款相关模块不等于当前开放写入：API/Graph安全开关保持关闭，仅选择订单等受控恢复开放。
+- MySQL保存消息与审计，SQLite保存checkpoint和演示认证。它们不组成跨库事务。Redis 锁不负责复制 checkpoint，多实例部署需保证对同一会话状态的访问一致。
+- 直接建单和退款入口保持关闭。只有显式开启 HITL 后，非复合任务的内置建单工具才可通过用户确认写入。
+
+## M1–M4 源码与运行约束
+
+### M1 并发与缓存
+
+[locks.py](../app/core/locks.py) 使用 Redis 租约、持有者校验和续期任务。[rate_limit.py](../app/core/rate_limit.py) 通过单条 Lua 脚本维护滑动窗口，依次检查用户和全局配额。Redis 故障时按 `RATE_LIMIT_FAIL_OPEN` 决定是否放行。此容灾策略不适用于建单授权。
+
+[cache.py](../app/core/cache.py) 按模型与文本缓存向量，按集合版本、策略、过滤条件和检索文本缓存叶子结果。Singleflight 在进程内合并相同回源请求。[dualwrite.py](../app/kb/dualwrite.py) 在 Milvus 刷盘成功后递增版本，旧键自然过期。写入和检索进程须使用同一 Redis 和前缀并开启缓存。版本更新失败时旧结果可能持续到 TTL 到期。
+
+### M2 延迟与诊断
+
+[retrieval.py](../app/core/retrieval.py) 对缺失子句批量编码，再有界并发检索，保留 Milvus 专用单线程。策略扩展查询在 [nodes.py](../app/graph/nodes.py) 的 `retrieve_policy` 并发执行，各自按输入顺序合并，同一块取最高重排分。两个并发限制都按单次调用生效。快速路由仅在没有历史锚点的首轮省略消解，在确定性物流覆盖时省略意图模型。
+
+[execution.py](../app/core/execution.py) 记录各阶段单调时钟耗时，嵌套和并行区间不能直接相加。[runtime.py](../app/graph/runtime.py) 的 SSE 进度只传固定标签，回答仍走证据检查。[模拟压测](../scripts/bench_latency.py) 统计路由及检索，在线流式 TTFT 从请求发出算至首个回答片段，进度标签不计入。
+
+### M3 工单确认
+
+1. [nodes.py](../app/graph/nodes.py) 先验证内置工具参数。[hitl.py](../app/core/hitl.py) 将用户、会话、工具和参数绑定到操作摘要，再按任务、工具调用 ID 和摘要生成幂等键。确认卡只回传会话 ID、布尔选择和一次性令牌。
+2. [runtime.py](../app/graph/runtime.py) 在会话锁内检查 SQL 归属、检查点身份与挂起中断。确认必须匹配当前预览。Redis 用 Lua 校验后原子删除，内存存储仅适合单进程。取消尽力撤销，授权存储不可用时拒绝确认。检查点含预览与短期令牌，应限制访问。
+3. 恢复会从节点开头执行。服务端重新核对参数指纹和幂等键，使用 ContextVar 向 [tickets.py](../app/tools/builtin/tickets.py) 注入写授权。[repository.py](../app/db/repository.py) 在同一事务中创建工单并更新会话，唯一键冲突回滚重查。只有本轮核验的工单号支持成功声明。
+4. 令牌消费和数据库提交不在同一个事务中。中断或超时后应先按幂等键核实落库状态，禁止自动换键重试。过期后需重新预览。新任务产生的新键不能防止用户再次发起独立申请。
+
+### M4 消融与运行指标
+
+[管理接口](../app/api/observability.py) 的 `runtime-metrics` 返回当前进程计数和配置白名单，不提供连接串或密钥。[消融引擎](../app/evaluation/rag_ablation.py) 验证清单摘要、分桶、相关性等级及引用。68 道可答题计算宏平均 Recall、MRR 与分级 NDCG；全体 80 题按返回结果最高分与各策略固定阈值分别计算可答和拒答 P/R/F1。阈值为示例值，未做独立校准。
+
+离线 BM25 使用字符二元组，向量使用同义概念及字符特征。RRF 融合两路排序，本地重排综合问句、关键词、正文和词法得分。拆句版对各子句召回，重排时参考整句消解省略，再用 [rag_merge.py](../app/core/rag_merge.py) 轮转去重。词表与规则在此开发集上迭代，不能据此推断未见样本表现。
+
+在线模式调用真实 [search_knowledge](../app/core/retrieval.py)，使用线上模型和拆句逻辑。先用项目 Milvus schema 在隔离环境导入 `data/rag_ablation/corpus.json`，保留整数主键 101–140、原问题、答案、分类和小节，按分类、问题、答案拼接 text 并生成 dense 向量。设置 `CACHE_ENABLED=false`、`SUBQUERY_SPLIT=true`，再运行 `python scripts/run_rag_ablation.py --mode online --collection <专用集合名>`。脚本检查集合是否存在及主键、问答是否匹配，不主动导入数据；在线模型调用可能收费。

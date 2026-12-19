@@ -340,7 +340,10 @@ def record_tool_result(context: dict, name: str, args: dict, data: dict | None,
     """
     out = record_action(context, {"kind": "tool_result", "tool": name,
                                   "business_status": business_status})
-    if name == "query_order":
+    if name == "create_ticket" and business_status == "ok" and isinstance(data, dict) and data.get("ticket_no"):
+        out["actions"][-1]["ticket_no"] = data["ticket_no"]
+        _add_fact(out, "ticket_no", data["ticket_no"], name)
+    elif name == "query_order":
         # A failed refresh also revokes its dependent facts. A later successful
         # ownership refresh must not accidentally revive old after-sales data.
         _drop_sources(out, {"query_order", "query_logistics", "query_warranty", "query_return_status", "query_faq"})

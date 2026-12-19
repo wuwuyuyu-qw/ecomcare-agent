@@ -13,7 +13,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
 from app.config import settings
-from app.core import summarizer
+from app.core import hitl, summarizer
 from app.core.locks import ConversationBusy, get_lock_backend
 from app.core.observability import attach_observability
 from app.core import budget, memory
@@ -180,12 +180,14 @@ def _graph_input(user_id: str, message: str, cid: int, msg_id: int,
 
 
 def _interrupt_payload(state: dict):
-    """从终态提取中断负载(整个 __interrupt__[0].value:含 type + orders/preview 等);
-    无中断返回 None。ch08 起中断不止订单选择器,负载透传、消费方按 type 分发。"""
+    """从终态提取前端需要的中断负载，幂等键仅留在服务端。"""
     intr = state.get("__interrupt__")
     if not intr:
         return None
-    return intr[0].value
+    payload = intr[0].value
+    if isinstance(payload, dict) and payload.get("type") == "confirm_ticket":
+        return {k: payload[k] for k in ("type", "preview", "confirmation_token", "action_digest")}
+    return payload
 
 
 async def _final_state(cid: int) -> dict:
@@ -261,11 +263,16 @@ async def _run_turn_impl(user_id, message, conversation_id) -> dict:
     return {"conversation_id": cid, "state": final, "interrupt": _interrupt_payload(final)}
 
 
+def _resume_command(value):
+    # Do not copy the bearer token into graph resume writes or tool messages.
+    return Command(resume={"confirmed": value["confirmed"]} if isinstance(value, dict) else value)
+
+
 async def _resume_turn_impl(conversation_id: int, resume_value, *, user_id: str) -> dict:
     """非流式续跑(供 /api/agent、eval):Command(resume) 回填后跑到下一个中断或结束。"""
     await assert_conversation_owner(conversation_id, user_id)
     config = _config(conversation_id)
-    final = await get_graph().ainvoke(Command(resume=resume_value), config)
+    final = await get_graph().ainvoke(_resume_command(resume_value), config)
     return {"conversation_id": conversation_id, "state": final,
             "interrupt": _interrupt_payload(final)}
 
@@ -292,9 +299,8 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 if "__interrupt__" in chunk:
                     payload = chunk["__interrupt__"][0].value
                     # 带上 conversation_id:中断时不发 done 帧,前端要靠这个才知道续跑用哪个会话。
-                    # Active readonly graph only pauses for owned-order selection.
                     ev = {"type": "interrupt", "kind": payload.get("type", ""), "conversation_id": cid}
-                    for k in ("orders", "preview"):
+                    for k in ("orders", "preview", "confirmation_token", "action_digest"):
                         if payload.get(k) is not None:
                             ev[k] = payload[k]
                     yield ev
@@ -338,7 +344,7 @@ async def _stream_turn_impl(user_id, message, conversation_id) -> AsyncIterator[
 async def _stream_resume_impl(conversation_id: int, resume_value, *, user_id: str) -> AsyncIterator[dict]:
     """前端点选订单后续跑同一会话的暂停流(Command(resume) 续 astream,事件与 stream_turn 同构)。"""
     await assert_conversation_owner(conversation_id, user_id)
-    async with aclosing(_stream_events(conversation_id, Command(resume=resume_value))) as source:
+    async with aclosing(_stream_events(conversation_id, _resume_command(resume_value))) as source:
         async for ev in source:
             yield ev
 
@@ -349,6 +355,35 @@ def _unanswered_tool_messages(state: dict, reason: str) -> list:
                         tool_call_id=tc["id"], name=tc["name"], status="error")
             for m in state.get("messages", []) if isinstance(m, AIMessage)
             for tc in m.tool_calls if tc["id"] not in answered]
+
+
+async def _authorize_ticket(payload, decision, uid, cid, scope):
+    if not isinstance(decision, dict) or type(decision.get("confirmed")) is not bool:
+        raise InvalidResume("请明确确认或取消建单")
+    token = payload.get("confirmation_token")
+    supplied = decision.get("confirmation_token")
+    digest = payload.get("action_digest")
+    key = payload.get("idempotency_key")
+    if not (token and digest and key) or (supplied is not None and supplied != token):
+        raise InvalidResume("工单预览已失效")
+    expected = hitl.ConfirmationRecord(uid, cid, digest, key)
+    if decision["confirmed"]:
+        if not supplied:
+            raise InvalidResume("缺少确认令牌")
+        try:
+            record = await hitl.get_confirmation_store().consume(
+                supplied, user_id=uid, conversation_id=cid, action_digest=digest)
+        except Exception:
+            raise InvalidResume("确认无效或已过期，请重新发起") from None
+        if record != expected:
+            raise InvalidResume("工单确认与当前任务不匹配")
+    else:
+        try:
+            await hitl.get_confirmation_store().revoke(token, user_id=uid, conversation_id=cid)
+        except Exception:
+            logger.warning("工单确认撤销失败，等待 TTL 到期")
+    # Only the current execution can authorize the restarted LangGraph node.
+    scope.ticket_decision = (expected, decision["confirmed"])
 
 
 async def _prepare_scope(cid: int, user_id: str, message: str | None, scope, *, resume_value=None) -> None:
@@ -368,13 +403,18 @@ async def _prepare_scope(cid: int, user_id: str, message: str | None, scope, *, 
             raise ConversationNotFound(cid)
         payloads = [item.value for task in getattr(snapshot, "tasks", ())
                     for item in getattr(task, "interrupts", ())]
-        if (len(payloads) != 1 or not isinstance(payloads[0], dict)
-                or payloads[0].get("type") != "select_order"):
+        if len(payloads) != 1 or not isinstance(payloads[0], dict):
+            raise InvalidResume("暂停状态无效")
+        payload = payloads[0]
+        if payload.get("type") == "select_order":
+            from app.tools.business import owns_order
+            if (not isinstance(resume_value, str) or not 1 <= len(resume_value) <= 64
+                    or not owns_order(user_id, resume_value)):
+                raise InvalidResume("请从当前账号自己的订单中选择")
+        elif settings.hitl_ticket_write_enabled and payload.get("type") == "confirm_ticket":
+            await _authorize_ticket(payload, resume_value, user_id, cid, scope)
+        else:
             raise InvalidResume("当前暂停步骤不支持此恢复操作")
-        from app.tools.business import owns_order
-        if (not isinstance(resume_value, str) or not 1 <= len(resume_value) <= 64
-                or not owns_order(user_id, resume_value)):
-            raise InvalidResume("请从当前账号自己的订单中选择")
         scope.initial_context = deepcopy(previous)
         scope.initial_context.update(request_id=scope.request_id, updated_at=utc_now())
         scope.task_id = previous.get("task_id") or scope.task_id

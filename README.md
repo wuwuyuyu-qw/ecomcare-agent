@@ -9,7 +9,7 @@
 - **受约束工具调用：**模型可以提出工具请求，服务端负责身份、允许表、参数与返回契约、只读重试及整轮 deadline。
 - **可追溯评测：**Graph/Tool Trace 与供应商 HTTP Usage 分层统计；业务评分、保护审计、未知费用分别报告。
 
-订单、商品与物流均为 **Mock 数据**；退款、真实工单写入关闭。项目可本地运行，不代表已经生产上线或完成通用防注入验证。
+订单、商品与物流均为 **Mock 数据**；退款写入关闭，工单写入默认关闭。项目可本地运行，不代表已经生产上线或完成通用防注入验证。
 
 ## 架构
 
@@ -22,7 +22,7 @@ flowchart TD
     MEM[Memory：消息历史 / 滑窗 / 摘要] -. 非授权依据 .-> G
     G --> WF[固定物流 Workflow]
     G --> RE[有界 ReAct：main_agent 与 agent_tools]
-    G --> K[知识 / 售后只读分支]
+    G --> K[知识 / 售后核验分支]
     WF --> TE[Tool Engine：身份 / 契约 / 权限 / 重试]
     RE --> TE
     TE --> B[内置 Mock 订单 / 商品]
@@ -30,7 +30,7 @@ flowchart TD
     TE --> FAQ[query_faq]
     FAQ --> RAG[Milvus Dense + BM25 → RRF → Rerank]
     K --> RAG
-    K --> FO[fetch_order：可信路径直接读取]
+    K --> FO[fetch_order：归属校验、结果契约与审计]
     RAG --> EV[证据充分性 / 政策来源与适用条件]
     EV --> RE
     EV --> FB[证据不足：保守答复]
@@ -59,6 +59,22 @@ flowchart TD
 | 成本与成功率观察不可信 | 请求级 Usage、未知保留、跨流状态隔离、缺测停止及离线回放 | [Usage](app/evaluation/usage_meter.py)、[费用闸](app/evaluation/money_guard.py)、[流式封装](app/core/llm.py) |
 
 政策版本、审批、正文哈希及适用条件检查属于额外约束，不等于任意政策资格或自然语言断言都已证明。[贡献与验证边界](docs/contributions.md)。
+
+## 生产级工程升级（M1–M4）
+
+- **M1** 配置 `REDIS_URL` 后启用分布式会话租约锁。滑动窗口限流和 Embedding/RAG 缓存分别通过 `RATE_LIMIT_ENABLED`、`CACHE_ENABLED` 开启。留空 Redis 地址时各进程独立计数和缓存。
+- **M2** 多子句先查缓存，批量编码缺失文本，再按 `SUBQUERY_MAX_CONCURRENCY` 有界检索。快速路由和 SSE 进度事件默认关闭。请求摘要的 `stage_timings` 记录各阶段耗时。
+- **M3** 工单写入默认关闭。已有 MySQL 库须先执行一次 [增量迁移](sql/ch11-hitl-idempotency.sql)，新库由 Compose 初始化。设置 `HITL_TICKET_WRITE_ENABLED=true` 后，用户核对预览并确认才可建单。令牌默认有效 300 秒，多进程须共享 Redis。退款和直接写入接口仍关闭。
+- **M4** 管理员可从 `GET /api/observability/runtime-metrics` 查看当前进程的缓存、锁、限流和功能配置。[独立合成评测集](data/rag_ablation/manifest.json) 包含 40 条文档与 80 题，数值条款仅供实验，不得导入生产知识库。
+
+在项目根目录离线复现，两条命令均不产生模型费用。
+
+```bash
+uv run --locked --group dev --no-group ml python scripts/bench_latency.py --mode simulated --requests 30 --concurrency 10
+uv run --locked --group dev --no-group ml python scripts/run_rag_ablation.py --mode offline
+```
+
+压测模拟上游延迟，覆盖路由和检索。消融的 `mode=offline_local_scorer` 使用本地字符与概念特征，结果只用于开发集对比。两条命令都支持 `--output-json <路径>`。真实 HTTP 压测需显式指定 `--mode online --token <登录令牌>`。在线检索评测需指定 `--mode online --collection <独立评测集合>`，详见[架构与评测口径](docs/architecture.md)。两种在线模式均可能产生费用。
 
 ## Windows 快速开始
 
@@ -131,6 +147,6 @@ provenance/          不携带旧Git历史的课程Prompt来源快照
 
 ## 当前限制与来源
 
-真实工单/退款、生产容量、多实例恢复、正式政策资格和未见样本泛化未验收。当前会话互斥为单进程实现；评测金额闸不等于手动聊天入口金额封顶。免费 Rerank 若不提供 Usage，严格评测应停止，不能把未知 Token 填成 0。
+真实工单/退款、生产容量、多实例恢复、正式政策资格和未见样本泛化未验收。多进程会话互斥需要配置共享 Redis；评测金额闸不等于手动聊天入口金额封顶。免费 Rerank 若不提供 Usage，严格评测应停止，不能把未知 Token 填成 0。
 
 原代码保留课程作者来源注释；第三方框架按各自许可证使用。本仓库没有替课程源码擅自添加 MIT / Apache 再许可。[版权及公开说明](COPYRIGHT.md) · [第三方组件](THIRD-PARTY-NOTICES.md)。

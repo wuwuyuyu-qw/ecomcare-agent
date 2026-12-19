@@ -140,3 +140,24 @@ def _calibration_block() -> dict:
 async def overview() -> dict:
     return {"cost": _cost_block(), "trend": await _trend_block(),
             "calibration": _calibration_block()}
+
+
+@router.get("/runtime-metrics")
+async def runtime_metrics():
+    """本进程计数和配置白名单。关闭的可选后端不触发初始化。"""
+    from app.core import cache, locks, rate_limit
+
+    return {
+        "cache": {"enabled": settings.cache_enabled,
+                  "backend": type(cache.get_cache_backend()).__name__ if settings.cache_enabled else None,
+                  **cache.metrics.snapshot()},
+        "lock": {"backend": type(locks.get_lock_backend()).__name__},
+        "rate_limit": {"enabled": settings.rate_limit_enabled,
+                       "backend": type(rate_limit.get_rate_limiter()).__name__ if settings.rate_limit_enabled else None,
+                       "user_rpm": settings.rate_limit_user_rpm, "global_rpm": settings.rate_limit_global_rpm,
+                       "window_seconds": settings.rate_limit_window_seconds},
+        "features": {"fast_path_routing_enabled": settings.fast_path_routing_enabled,
+                     "stream_progress_events_enabled": settings.stream_progress_events_enabled,
+                     "hitl_ticket_write_enabled": settings.hitl_ticket_write_enabled,
+                     "subquery_max_concurrency": settings.subquery_max_concurrency},
+    }

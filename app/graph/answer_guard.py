@@ -98,7 +98,22 @@ def _historical_refund_clause(clause: str, context: dict) -> bool:
     return re.fullmatch(pattern, clause) is not None
 
 
+def _confirmed_ticket(context: dict) -> str | None:
+    fact = _fresh_fact(context, "ticket_no", {"create_ticket"})
+    if fact and any(a.get("tool") == "create_ticket" and a.get("business_status") == "ok"
+                    and a.get("ticket_no") == fact.get("value") and a.get("scope") == _scope(context)
+                    for a in context.get("actions", [])):
+        return fact["value"]
+    return None
+
+
 def _side_effect_claim(answer: str, context: dict) -> bool:
+    ticket = _confirmed_ticket(context)
+    mentioned = re.findall(
+        r"(?i)(?:工单(?:号|编号)|ticket\s*(?:no\.?|#))\s*(?:为|是)?[：:#\s]*([a-z0-9-]+)"
+        r"|(?<![a-z0-9])(T[A-F0-9]{5,})(?![a-z0-9])", answer)
+    if any((label or bare) != ticket for label, bare in mentioned):
+        return True
     for clause in _CLAUSE_SPLIT.split(answer):
         if _historical_refund_clause(clause, context):
             continue
@@ -108,6 +123,9 @@ def _side_effect_claim(answer: str, context: dict) -> bool:
                 # is safe. Look near this match so an earlier '没有收到' does
                 # not conceal a later independent '已经创建工单' assertion.
                 nearby = clause[max(0, match.start() - 5):match.end()]
+                if (ticket and pattern in _SIDE_EFFECT_PATTERNS[:2] and "工单" in match.group()
+                        and "退款" not in match.group() and "处理" not in match.group()):
+                    continue
                 if not _NEGATION.search(nearby):
                     return True
     return False
@@ -182,7 +200,10 @@ def guard_answer(state: dict, answer: str) -> dict:
     terminal = context.get("termination_reason", "")
 
     if _side_effect_claim(text, context):
-        return _result("当前演示尚未创建工单或执行退款。可以继续核验问题并提供人工交接建议。",
+        verified = _confirmed_ticket(context)
+        fallback = (f"本次核验的工单号为 {verified}，其他处理结果尚未核实。" if verified else
+                    "当前演示尚未创建工单或执行退款。可以继续核验问题并提供人工交接建议。")
+        return _result(fallback,
                        allowed=False, reason="readonly_action_claim", termination="unsupported_action_claim")
 
     # A server-produced controlled failure already has a safe answer. Do not

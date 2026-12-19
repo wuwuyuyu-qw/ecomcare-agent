@@ -159,6 +159,7 @@ class RefundResult(_Strict):
 class TicketResult(_Strict):
     ticket_no: Text
     status: Literal["已转人工"]
+    idempotent_replay: bool | None = None
 
 
 class OrderInput(_Strict):

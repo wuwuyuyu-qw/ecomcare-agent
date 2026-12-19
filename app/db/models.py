@@ -71,6 +71,10 @@ class Faq(Base):
 class Ticket(Base):
     __tablename__ = "tickets"
 
+    user_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    action_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
     ticket_no: Mapped[str] = mapped_column(String(32), primary_key=True)
     conversation_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("conversations.id")
