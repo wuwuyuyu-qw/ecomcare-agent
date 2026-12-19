@@ -14,6 +14,7 @@ from langgraph.types import Command
 
 from app.config import settings
 from app.core import summarizer
+from app.core.locks import ConversationBusy, get_lock_backend
 from app.core.observability import attach_observability
 from app.core import budget, memory
 from app.core.execution import UsageCollector, current_execution, execution_scope, remaining_seconds, utc_now, record_stream_event
@@ -40,19 +41,12 @@ class ConversationNotFound(Exception):
     pass
 
 
-class ConversationBusy(Exception):
-    pass
-
-
 class InvalidResume(Exception):
     pass
 
 
 class TurnExecutionTimeout(Exception):
     pass
-
-
-_active_conversations: set[int] = set()
 
 
 async def assert_conversation_owner(conversation_id: int, user_id: str):
@@ -65,15 +59,10 @@ async def assert_conversation_owner(conversation_id: int, user_id: str):
 
 @asynccontextmanager
 async def _conversation_guard(cid: int):
-    # Process-local serialization for the documented one-worker local demo.
-    # No await between check/add; distributed workers require a database lease.
-    if cid in _active_conversations:
-        raise ConversationBusy(cid)
-    _active_conversations.add(cid)
-    try:
+    # 会话互斥委托给可插拔锁后端(app/core/locks):单机默认进程内锁,
+    # 配置 redis_url 后即为跨 Worker 的 Redis 租约锁。
+    async with get_lock_backend().acquire(cid):
         yield
-    finally:
-        _active_conversations.discard(cid)
 
 
 def _config(cid: int) -> dict:

@@ -27,6 +27,8 @@ from app.api.observability import router as observability_router
 from app.api.rageval import router as rageval_router
 from app.api.review import router as review_router
 from app.api.topics import router as topics_router
+from app.config import settings
+from app.core import locks
 from app.graph import runtime
 
 # 让 app.* 的 INFO 日志可见(uvicorn 默认不给 app 记录器配 INFO handler,
@@ -73,6 +75,7 @@ async def lifespan(app: FastAPI):
     from app.tools import registry as tool_registry
     tool_registry.scan_builtin()   # ch08:内置工具服务启动时登记(扫描 builtin/ 包,import 即注册)
     _check_context_budget()
+    locks.init_lock_backend()      # 会话租约锁:redis_url 为空=进程内锁,非空=Redis 分布式锁
     await runtime.init_graph()
     app.state.graph_ready = True
     try:
@@ -85,7 +88,10 @@ async def lifespan(app: FastAPI):
             await summarizer.close_background_tasks()
             await runtime.close_graph()
         finally:
-            await asyncio.gather(embeddings.close_client(), rerank.close_client())
+            try:
+                await asyncio.gather(embeddings.close_client(), rerank.close_client())
+            finally:
+                await locks.close_lock_backend()
 
 
 def _check_context_budget() -> None:
@@ -123,6 +129,14 @@ async def readyz():
         checks["database"] = True
     except Exception:
         pass
+    if settings.redis_url:
+        # Redis 租约锁健康检查:仅 ping 后端,不发模型请求;2s 超时记失败不阻塞就绪。
+        checks["redis"] = False
+        try:
+            async with asyncio.timeout(2):
+                checks["redis"] = await locks.get_lock_backend().ping()
+        except Exception:
+            pass
     ready = all(checks.values())
     return JSONResponse({"ready": ready, "checks": checks,
                          "scope": "graph_database_and_startup_knowledge; provider_and_mcp_not_probed"},

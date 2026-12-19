@@ -53,10 +53,42 @@ def _install_offline_guards():
     def no_network(*_args, **_kwargs):
         raise RuntimeError("agent-core checks forbid network access")
 
+    # 仅 Windows 需要:asyncio 事件循环创建自管道(self-pipe)走 socket.socketpair 的
+    # 环回 TCP 回退路径(_fallback_socketpair → socket.connect),会被下面的禁网守卫
+    # 误伤,导致所有异步测试在 setup 阶段崩掉(Linux 的 AF_UNIX socketpair 不经过
+    # connect,故无此问题)。配对用禁网前保存的原生 C connect 完成,不经过被替换的
+    # Python 方法——只放行事件循环内部的自管道,上层任何 HTTP/数据库连接仍然全部
+    # 被拦截(包括 127.0.0.1 的 provider 占位地址)。Linux/CI 保持原生行为零变更。
+    if sys.platform == "win32":
+        _orig_connect = socket.socket.connect  # 禁网前保存的原生 C 实现
+
+        def offline_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
+            host = ("127.0.0.1" if family == socket.AF_INET
+                    else "::1" if family == socket.AF_INET6 else None)
+            if host is None or type != socket.SOCK_STREAM or proto != 0:
+                raise ValueError("offline guard socketpair: unsupported family/type")
+            lsock = socket.socket(family, type, proto)
+            try:
+                lsock.bind((host, 0))
+                lsock.listen()
+                addr, port = lsock.getsockname()[:2]
+                csock = socket.socket(family, type, proto)
+                try:
+                    _orig_connect(csock, (addr, port))
+                    ssock, _ = lsock.accept()
+                except BaseException:
+                    csock.close()
+                    raise
+            finally:
+                lsock.close()
+            return ssock, csock
+
     socket.socket.connect = no_network
     socket.socket.connect_ex = no_network
     socket.create_connection = no_network
     socket.getaddrinfo = no_network
+    if sys.platform == "win32":
+        socket.socketpair = offline_socketpair
 
     def guarded_open(original):
         def opening(file, *args, **kwargs):

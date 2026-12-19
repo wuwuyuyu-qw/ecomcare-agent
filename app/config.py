@@ -67,6 +67,12 @@ class Settings(BaseSettings):
     # token 花销不在环里卡:那是成本控制,归 ch09 跟 Langfuse 的账一起看。
     # tokens_used 仍逐步累加,进 trace 供排障和统计,只是不再当停止条件。
     checkpointer_db_path: str = "data/ch05_checkpoints.sqlite"  # LangGraph checkpointer(data/*.db* 已 gitignore)
+    # 会话租约锁:多 Worker 部署时填 Redis 地址启用分布式锁(lease lock),
+    # 留空则退回进程内锁,保持单机/离线演示与测试的原有行为。
+    redis_url: str = ""                 # 空=进程内锁;启用示例 redis://127.0.0.1:16379/0
+    conversation_lock_ttl_seconds: float = Field(default=30.0, ge=5.0, le=300.0)  # 租约 TTL,超时自动释放
+    conversation_lock_renew_interval_seconds: float = Field(default=10.0, ge=1.0, le=100.0)  # Watchdog 续约间隔
+    conversation_lock_key_prefix: str = "ecomcare:conv_lock:"
     # ch06 意图识别模型配置(先求准:默认大模型;降级路仅种子,本章不实现运行时)
     # 意图识别、摘要各是一个模型槽位:三项留空就跟 CHAT 用同一家,
     # 想把某个用途换到别家上游(比如摘要走更便宜的托管方)才填这两组。
