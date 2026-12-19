@@ -302,7 +302,8 @@ async def load_retrieval(key: str | None, loader: Callable[[], Awaitable[list[di
     async def load():
         result = await loader()
         # 固定使用读取时的版本，即使写入期间版本变化也不会污染新版。
-        await backend.set_json(key, result, settings.rag_cache_ttl_seconds)
+        if not any(hit.get("rerank_degraded") for hit in result):
+            await backend.set_json(key, result, settings.rag_cache_ttl_seconds)
         return result
 
     def joined():

@@ -45,6 +45,15 @@ class _CumulativeUsageChatOpenAI(ChatOpenAI):
 
     _prev_usage: dict = PrivateAttr(default_factory=dict)
 
+    def _get_request_payload(self, *args, **kwargs):
+        payload = super()._get_request_payload(*args, **kwargs)
+        if settings.pii_redaction_enabled:
+            from app.core.guardrails import redact_content
+            for field in ("messages", "input", "instructions"):
+                if field in payload:
+                    payload[field] = redact_content(payload[field])
+        return payload
+
     def _stream(self, *args, **kwargs):
         # A shallow model copy shares SDK clients/configuration, but this dict
         # belongs only to this stream. Reuse, threads and interleaved generators
@@ -78,6 +87,10 @@ class _CumulativeUsageChatOpenAI(ChatOpenAI):
 def resolve_slot(slot: str = "chat") -> tuple[str, str, str]:
     """按用途取 (模型名, 地址, key)。intent / summary 各是一个槽位,三项分别留空就
     回落 CHAT 那组——只用一家上游时它们一个都不用填,想把某个用途换到别家才填。"""
+    if (slot == "fallback_chat" and settings.fallback_chat_base_url
+            and settings.fallback_chat_base_url != settings.chat_base_url
+            and not settings.fallback_chat_api_key):
+        raise ValueError("A separate fallback endpoint requires FALLBACK_CHAT_API_KEY")
     if slot == "chat":
         return settings.chat_model, settings.chat_base_url, settings.chat_api_key
     return (

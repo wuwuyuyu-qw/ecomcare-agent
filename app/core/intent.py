@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.config import settings
-from app.core import llm
+from app.core import llm, model_router
 from app.core.llm import get_chat_model
 from app.core.prompts import INTENT_CLASSIFY_PROMPT
 
@@ -27,10 +27,18 @@ async def classify(query: str, history: str = "") -> dict:
     """九类意图 + confidence(ch08 增「人工」:明确要求建工单/转人工)。扁平字段避开 glm 嵌套 502;
     解析失败/越界 → 归「其他」(最保守兜底,替换 ch05 的回退闲聊)。
     模型默认走 settings.intent_model(空则回落 chat_model)——先求准。"""
-    model = llm.structured(_Intent, slot="intent")
-    try:
-        r: _Intent = await (INTENT_CLASSIFY_PROMPT | model).ainvoke(
+    async def predict(name=None):
+        model = llm.structured(_Intent, slot="intent", **({"model": name} if name else {}))
+        result = await (INTENT_CLASSIFY_PROMPT | model).ainvoke(
             {"query": query, "history": history or "(无)"})
+        if name and "confidence" not in result.model_fields_set:
+            raise ValueError("missing intent confidence")
+        return result
+
+    try:
+        if settings.intent_mode == "cost" and settings.intent_small_model:
+            return await model_router.route_intent(predict, llm.resolve_slot("intent")[0])
+        r: _Intent = await model_router.protected_call("intent_large", predict)
     except Exception:
         return {"intent": "其他", "confidence": 0.0}
     intent = r.intent if r.intent in INTENTS else "其他"

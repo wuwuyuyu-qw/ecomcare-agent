@@ -86,7 +86,7 @@ def record_span(stage: str, duration_ms: int, meta: dict | None = None) -> None:
         return
     # 阶段名由调用点固定，元数据只允许已知的数值计数，不序列化异常或业务输入。
     meta = meta or {}
-    safe = {k: meta[k] for k in ("batch_size", "top_k", "hit_count")
+    safe = {k: meta[k] for k in ("batch_size", "top_k", "hit_count", "fallback")
             if type(meta.get(k)) is int}
     scope.stage_timings.append({"stage": stage, "duration_ms": duration_ms,
                                 "ok": meta.get("ok") is not False, "meta": safe})

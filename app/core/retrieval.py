@@ -141,5 +141,19 @@ async def _search_leaf(query: str, strategy: str, top_k: int, category: str | No
 
     docs = [f"{h['question']} {h['answer']}" for h in hits]
     async with trace_span("rag_rerank", {"hit_count": len(hits)}):
-        ranked = await rerank.rerank(query, docs, top_n=top_k)
+        if settings.circuit_breaker_enabled:
+            from app.core.model_router import router_metrics
+            from app.core.resilience import get_breaker
+            try:
+                ranked = await get_breaker("rerank").call(rerank.rerank, query, docs, top_n=top_k)
+            except Exception:
+                if not settings.rerank_fallback_to_hybrid:
+                    raise
+                router_metrics.record("rerank_degraded")
+                # Two Milvus lists, RRFRanker(k=60). Preserve rank and original score.
+                return [{**h, "rerank_degraded": True,
+                         "rerank_score": min(1.0, max(0.0, h.get("score", 0) * 61 / 2))}
+                        for h in hits[:top_k]]
+        else:
+            ranked = await rerank.rerank(query, docs, top_n=top_k)
     return [{**hits[idx], "rerank_score": score} for idx, score in ranked]

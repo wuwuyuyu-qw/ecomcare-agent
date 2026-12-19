@@ -24,10 +24,10 @@
 - `nodes.fetch_order` 先校验订单归属，缺少有效订单时中断供本人选择。直读快照后复用 `contracts.validate_result` 校验 `query_order`，通过后才写入任务事实。工具事件和数据库审计独立记录，审计失败仅告警。
 - 物流Workflow以自身授权、规则及模板完成输出，不经过通用answer_guard。
 - TaskContext在Graph层约束业务依赖；工具引擎本身不是完整任务状态机。
-- MySQL保存消息与审计，SQLite保存checkpoint和演示认证。它们不组成跨库事务。Redis 锁不负责复制 checkpoint，多实例部署需保证对同一会话状态的访问一致。
+- MySQL 保存消息与审计，SQLite 保存演示认证。检查点默认使用 SQLite，多实例可选共享 Redis。跨库没有统一事务，所有实例仍须独立校验身份和会话归属。
 - 直接建单和退款入口保持关闭。只有显式开启 HITL 后，非复合任务的内置建单工具才可通过用户确认写入。
 
-## M1–M4 源码与运行约束
+## M1–M5 源码与运行约束
 
 ### M1 并发与缓存
 
@@ -50,8 +50,43 @@
 
 ### M4 消融与运行指标
 
-[管理接口](../app/api/observability.py) 的 `runtime-metrics` 返回当前进程计数和配置白名单，不提供连接串或密钥。[消融引擎](../app/evaluation/rag_ablation.py) 验证清单摘要、分桶、相关性等级及引用。68 道可答题计算宏平均 Recall、MRR 与分级 NDCG；全体 80 题按返回结果最高分与各策略固定阈值分别计算可答和拒答 P/R/F1。阈值为示例值，未做独立校准。
+[管理接口](../app/api/observability.py) 的 `runtime-metrics` 返回当前进程计数和配置白名单，不提供连接串或密钥。[消融引擎](../app/evaluation/rag_ablation.py) 验证清单摘要、分桶、相关性等级及引用。68 道可答题计算宏平均 Recall、MRR 与分级 NDCG。全体 80 题按返回结果最高分与策略阈值计算可答和拒答 P/R/F1。离线 RRF 同时报告默认与校准阈值，在线模式保留原阈值。
 
 离线 BM25 使用字符二元组，向量使用同义概念及字符特征。RRF 融合两路排序，本地重排综合问句、关键词、正文和词法得分。拆句版对各子句召回，重排时参考整句消解省略，再用 [rag_merge.py](../app/core/rag_merge.py) 轮转去重。词表与规则在此开发集上迭代，不能据此推断未见样本表现。
 
 在线模式调用真实 [search_knowledge](../app/core/retrieval.py)，使用线上模型和拆句逻辑。先用项目 Milvus schema 在隔离环境导入 `data/rag_ablation/corpus.json`，保留整数主键 101–140、原问题、答案、分类和小节，按分类、问题、答案拼接 text 并生成 dense 向量。设置 `CACHE_ENABLED=false`、`SUBQUERY_SPLIT=true`，再运行 `python scripts/run_rag_ablation.py --mode online --collection <专用集合名>`。脚本检查集合是否存在及主键、问答是否匹配，不主动导入数据；在线模型调用可能收费。
+
+### M5 共享状态、容错与安全
+
+**状态与恢复**　[AsyncRedisSaver](../app/graph/checkpointer.py) 在 `CHECKPOINTER_BACKEND=redis` 时通过公共异步客户端接入。缺少 `REDIS_URL` 会阻止启动。各 Worker 共享同一 Redis 和 `CHECKPOINTER_KEY_PREFIX`，默认前缀为 `ecomcare:ckpt:`。每个 thread 使用独立 Hash，字段按 namespace 和检查点 ID 隔离。使用 LangGraph typed serde 和 Base64 保存快照、元数据、父指针及待处理写入。Lua 按有序 UUID 更新最新指针，原子合并同一任务的写入。每次写入刷新整个会话的 TTL，默认 604800 秒。活跃会话会保留历史版本，需监测大键与内存。过期后无法续跑旧中断，`adelete_thread` 删除该线程全部版本。切换后端没有自动迁移。Redis 应限制访问，按恢复要求配置持久化和副本，并为短期令牌单独设置过期时间。
+
+**入口**　[guardrails.py](../app/core/guardrails.py) 在普通和 SSE 对话写入消息前统一处理文本。`INPUT_GUARDRAIL_ENABLED=true` 时，归一化后匹配指令劫持、伪造角色、越权退款或跨账号查询。高风险只保留固定占位符和规则名，`task_entry → log` 结束并跳过后台摘要，终止原因是 `input_guardrail_blocked`。中风险继续走原权限和证据检查。规则可能漏检或误判，业务授权始终以服务端身份和工具策略为准。
+
+`PII_REDACTION_ENABLED=true` 时，手机号、身份证号和银行卡号在入库前替换。对话模型的请求体、向量和重排输入还会检查历史内容。脱敏器返回局部映射，只有核验原用户后才可调用 `restore`。当前入口直接丢弃映射，不自动回显，不回写历史数据。
+
+**模型与检索**　[model_router.py](../app/core/model_router.py) 的常规意图路径默认 `INTENT_MODE=accuracy`。设置 `cost` 与 `INTENT_SMALL_MODEL` 后，仅当小模型返回合法结构和显式置信度且达到 `INTENT_CONF_THRESHOLD`（默认 0.6）时采用结果。其余情况升级到 `INTENT_MODEL` 或主聊天模型，记录实际配置模型名和层级。确定性快速路由和复合联合分诊各自保持独立。配置 `FALLBACK_CHAT_MODEL` 后，主助手遇上游异常或熔断会以相同工具权限切换，记录计数和耗时。独立地址需要显式提供 `FALLBACK_CHAT_API_KEY`。
+
+[resilience.py](../app/core/resilience.py) 由 `CIRCUIT_BREAKER_ENABLED` 控制。每个 Worker 按服务分别计数。默认连续失败 5 次开路，30 秒后放行 2 次探测。全部成功恢复，任一失败重新开路，取消释放名额，上一轮迟到的结果不会覆盖新状态。启用熔断且 `RERANK_FALLBACK_TO_HYBRID=true` 时，重排故障保留原始 RRF 顺序并标注 `rerank_degraded`。回退分按两路 RRF 理论上限 `2/61` 归一化，仅代表排序强度，不能解释为相关概率。降级结果跳过正常缓存。
+
+**观测与评测**　`GET /metrics` 公开进程级 Prometheus 文本，部署时应通过入口网络策略限制访问并分别抓取 Worker。缓存、限流、路由和护栏计数仅使用固定标签。熔断状态 0、1、2 分别表示关闭、半开和打开。管理员可通过 `GET /api/observability/runtime-metrics` 查看同进程摘要。
+
+[judge_calibration.py](../app/evaluation/judge_calibration.py) 提供抗冗长偏置的 `RUBRIC`。用 `await pairwise_debiased_judge(question, a, b, judge_fn)` 注入同步或异步裁判，每对调用两次，返回标签须为 A、B 或 tie。交换位置后映射到原答案，始终选择同一位置记为 `tie_position_bias`，出现平局保守判平。将原始顺序的人类标签与最终标签传给 `calibration_report` 可得到一致率、Cohen’s κ、位置偏置率和混淆矩阵（行是人工，列是裁判）。完全一致的单类样本按约定记 κ=1。
+
+**开发集校准口径，非留出集泛化**　[离线消融](../scripts/run_rag_ablation.py) 枚举不同最高分和全拒答边界，无命中始终拒答，最大化可答与拒答的宏平均 F1。80 题上 RRF 阈值从 0.03 调到约 0.0327868852，拒答 F1 从 0.118 升至 0.256，可答 F1 从 0.895 降到 0.760，宏平均从 0.50638 升至 0.50837。排序不变，生产参数不变。加 `--fixed-rrf` 可复现原结果。
+
+### 复现与验收
+
+按 [README](../README.md) 初始化环境。Push 与 PR 按 [offline.yml](../.github/workflows/offline.yml) 先执行兼容门禁，再执行九文件套件。离线复现命令如下。
+
+```bash
+uv run --locked --group dev --no-group ml python -B scripts/check_agent_core.py --tests-only --compatible-course
+uv run --locked --group dev --no-group ml pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py -v
+uv run --locked --group dev --no-group ml python scripts/run_rag_ablation.py --mode offline
+```
+
+本机已完成建表与 [HITL 迁移](../sql/ch11-hitl-idempotency.sql) 后，将 Redis 和 MySQL 地址设为回环地址，运行 [verify_live_stack.py](../scripts/verify_live_stack.py)。脚本检查续租与防误删、滑动窗口、缓存换代、跨实例中断恢复、令牌防重放和工单唯一写入。每次使用独立 Redis 前缀和随机用户，结束时按范围清理，失败返回非零。异常中断时可按 `ecomcare:verify:` 前缀及合成用户核对残留。输出默认打印到终端，可指定 `--output-json` 和 `--output-markdown`。仅显式附加 `--include-online-llm` 时发起可能收费的聊天请求。
+
+```bash
+docker compose up -d --wait mysql redis
+uv run --locked --group dev --no-group ml python scripts/verify_live_stack.py
+```

@@ -34,9 +34,14 @@ def _builder() -> StateGraph:
 
     # 骨架:消解 → 意图 → 分流
     b.add_edge(START, "task_entry")
-    b.add_conditional_edges("task_entry", lambda state: "cancelled" if
-        (state.get("task_context") or {}).get("cancelled") else "continue",
-        {"cancelled": "log", "continue": "resolve_reference"})
+
+    def after_entry(state):
+        context = state.get("task_context") or {}
+        if context.get("cancelled") or context.get("termination_reason") == "input_guardrail_blocked":
+            return "log"
+        return "resolve_reference"
+
+    b.add_conditional_edges("task_entry", after_entry, ["log", "resolve_reference"])
     b.add_edge("resolve_reference", "classify_intent")
     b.add_conditional_edges("classify_intent", route_by_intent, {
         "escalate": "complaint_reply",

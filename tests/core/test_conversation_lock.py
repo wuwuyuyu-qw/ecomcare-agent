@@ -10,6 +10,7 @@ import json
 import os
 import time
 from contextlib import asynccontextmanager
+from unittest.mock import Mock
 
 import pytest
 
@@ -446,19 +447,28 @@ class _PingOnlyBackend:
         pass
 
 
-async def test_readyz_checks_unchanged_without_redis_url(monkeypatch):
+@pytest.fixture
+def offline_database(monkeypatch):
+    engine = Mock()
+    engine.connect.side_effect = ConnectionError("offline readiness probe")
+    monkeypatch.setattr("app.db.base.engine", engine)
+    return engine
+
+
+async def test_readyz_checks_unchanged_without_redis_url(monkeypatch, offline_database):
     """redis_url 为空时,/readyz 的 checks 结构保持原样(不出现 redis 键)。"""
     from app.main import app, readyz
     monkeypatch.setattr("app.config.settings.redis_url", "")
     app.state.graph_ready = True
     app.state.knowledge_ready = True
-    response = await readyz()   # database 不可达时被原有 try/except 吞掉,不影响本断言
+    response = await readyz()
+    offline_database.connect.assert_called_once()
     checks = json.loads(response.body)["checks"]
     assert "redis" not in checks
     assert set(checks) == {"graph", "knowledge", "database"}
 
 
-async def test_readyz_reports_redis_when_configured(monkeypatch):
+async def test_readyz_reports_redis_when_configured(monkeypatch, offline_database):
     """redis_url 非空时,checks 增加 redis 健康检查(ping 后端,不发模型请求)。"""
     from app.main import app, readyz
     monkeypatch.setattr("app.config.settings.redis_url", "redis://127.0.0.1:16379/0")
@@ -469,6 +479,8 @@ async def test_readyz_reports_redis_when_configured(monkeypatch):
     checks = json.loads(response.body)["checks"]
     assert "redis" in checks
     assert checks["redis"] is True
+    assert checks["database"] is False
+    offline_database.connect.assert_called_once()
 
 
 async def test_lifespan_initializes_and_closes_lock_backend(monkeypatch):

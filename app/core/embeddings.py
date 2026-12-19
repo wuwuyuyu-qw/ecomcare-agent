@@ -26,6 +26,9 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
         raise ValueError("嵌入输入必须是非空文本列表")
     if not texts:
         return []
+    if settings.pii_redaction_enabled:
+        from app.core.guardrails import redact_content
+        texts = redact_content(texts)
     if settings.cache_enabled:
         return await cache.cached_embeddings(texts, _embed_uncached)
     return await _embed_uncached(texts)

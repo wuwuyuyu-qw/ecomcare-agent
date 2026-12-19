@@ -108,6 +108,9 @@ async def rerank(query: str, docs: list[str], top_n: int | None = None) -> list[
     不用 openai 客户端。"""
     if not docs:
         return []
+    if settings.pii_redaction_enabled:
+        from app.core.guardrails import redact_content
+        query, docs = redact_content(query), redact_content(docs)
     payload = {"model": settings.rerank_model, "query": query, "documents": docs,
                "top_n": top_n or len(docs)}
     resp = await _post(_rerank_url(), payload,

@@ -16,7 +16,9 @@
 ```mermaid
 flowchart TD
     U[用户请求] --> API[FastAPI：认证 / 会话归属]
-    API --> RT[Runtime：单会话互斥 / 整轮 deadline]
+    API --> IN[滑动窗口限流 / 注入检查 / PII 脱敏]
+    IN --> RT[Runtime：单会话互斥 / 整轮 deadline]
+    RT -. 高风险 .-> DENY[安全答复与规则审计]
     RT --> G[LangGraph：任务入口 / 指代消解 / 意图路由]
     TC[TaskContext：claims / verified facts / scope / TTL] -. 当前事实与依赖 .-> G
     MEM[Memory：消息历史 / 滑窗 / 摘要] -. 非授权依据 .-> G
@@ -41,14 +43,16 @@ flowchart TD
     WD --> OUT[答复 / 人工处理建议]
     AG --> OUT
     FB --> OUT
-    RT -. 恢复状态 .-> CP[SQLite checkpoint]
+    RT -. 恢复状态 .-> CP[SQLite 或共享 Redis 检查点]
+    RE -. 写入预览 .-> HITL[一次性确认 / MySQL 唯一幂等键]
+    RE -. 模型调用 .-> CB[主备模型与熔断器]
     OUT --> AUD[MySQL 消息 / 工具审计]
     OBS[评测 Trace / HTTP Usage / 预算保护] -. 受控评测启用 .-> RT
 ```
 
 物流走固定业务 Workflow；业务问答可进入 ReAct 工具循环；知识分支先检索再生成。所有路径并非共用一个 Guard，`fetch_order` 也不是经 Tool Engine 读取。[架构与源码导航](docs/architecture.md)。
 
-**核心技术：**Python 3.12、FastAPI/Pydantic、LangGraph/LangChain、MCP、Milvus、MySQL/SQLAlchemy、SQLite、HTTPX、Docker。
+**核心技术：**Python 3.12、FastAPI/Pydantic、LangGraph/LangChain、MCP、Milvus、MySQL/SQLAlchemy、Redis、SQLite、HTTPX、Docker。
 
 ## 三项二次开发重点
 
@@ -60,21 +64,36 @@ flowchart TD
 
 政策版本、审批、正文哈希及适用条件检查属于额外约束，不等于任意政策资格或自然语言断言都已证明。[贡献与验证边界](docs/contributions.md)。
 
-## 生产级工程升级（M1–M4）
+## 生产级工程升级（M1–M5）
 
 - **M1** 配置 `REDIS_URL` 后启用分布式会话租约锁。滑动窗口限流和 Embedding/RAG 缓存分别通过 `RATE_LIMIT_ENABLED`、`CACHE_ENABLED` 开启。留空 Redis 地址时各进程独立计数和缓存。
 - **M2** 多子句先查缓存，批量编码缺失文本，再按 `SUBQUERY_MAX_CONCURRENCY` 有界检索。快速路由和 SSE 进度事件默认关闭。请求摘要的 `stage_timings` 记录各阶段耗时。
 - **M3** 工单写入默认关闭。已有 MySQL 库须先执行一次 [增量迁移](sql/ch11-hitl-idempotency.sql)，新库由 Compose 初始化。设置 `HITL_TICKET_WRITE_ENABLED=true` 后，用户核对预览并确认才可建单。令牌默认有效 300 秒，多进程须共享 Redis。退款和直接写入接口仍关闭。
 - **M4** 管理员可从 `GET /api/observability/runtime-metrics` 查看当前进程的缓存、锁、限流和功能配置。[独立合成评测集](data/rag_ablation/manifest.json) 包含 40 条文档与 80 题，数值条款仅供实验，不得导入生产知识库。
 
-在项目根目录离线复现，两条命令均不产生模型费用。
+- **M5** 多 Worker 可将会话锁、检查点和确认令牌放在共享 Redis。意图模型支持按置信度升级，主助手可切备用模型，Rerank 故障可退回混合召回。入口提供注入检查和敏感号码脱敏。评测增加位置对调、Cohen’s κ 和 RRF 阈值扫描。Prometheus 可抓取 `GET /metrics`，部署时请限制抓取来源。
+
+### 配置与复现
+
+默认使用 SQLite 和单次主意图分类。熔断、输入检查和脱敏均默认关闭。启用多 Worker 时在各实例使用相同的 `REDIS_URL`、键前缀与 `CHECKPOINTER_BACKEND=redis`，切换前处理完旧后端的挂起会话。可选配置见 [.env.example](.env.example) 和[架构说明](docs/architecture.md#m5-共享状态容错与安全)。
+
+在项目根目录用 Python 3.12、uv 和本地 `.env` 运行。离线命令无需有效服务密钥，干净环境可使用 [CI 的占位配置](.github/workflows/offline.yml)。
 
 ```bash
+uv run --locked --group dev --no-group ml python -B scripts/check_agent_core.py --tests-only --compatible-course
+uv run --locked --group dev --no-group ml pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py -v
 uv run --locked --group dev --no-group ml python scripts/bench_latency.py --mode simulated --requests 30 --concurrency 10
 uv run --locked --group dev --no-group ml python scripts/run_rag_ablation.py --mode offline
 ```
 
-压测模拟上游延迟，覆盖路由和检索。消融的 `mode=offline_local_scorer` 使用本地字符与概念特征，结果只用于开发集对比。两条命令都支持 `--output-json <路径>`。真实 HTTP 压测需显式指定 `--mode online --token <登录令牌>`。在线检索评测需指定 `--mode online --collection <独立评测集合>`，详见[架构与评测口径](docs/architecture.md)。两种在线模式均可能产生费用。
+压测模拟上游延迟，覆盖路由和检索。消融的 `mode=offline_local_scorer` 使用本地字符与概念特征，结果只用于开发集对比。压测和消融都支持 `--output-json <路径>`。默认展示 RRF 固定阈值与开发集校准结果，加 `--fixed-rrf` 可复现原基线。真实 HTTP 压测需显式指定 `--mode online --token <登录令牌>`。在线检索评测需指定 `--mode online --collection <独立评测集合>`，详见[架构与评测口径](docs/architecture.md)。两种在线模式均可能产生费用。
+
+**本机真机验收** 先完成下方环境初始化、MySQL 表迁移和 Redis 启动，在 `.env` 设置回环地址的 `DATABASE_URL` 与 `REDIS_URL`（默认端口示例为 `redis://127.0.0.1:16379/0`）。执行以下命令将写入并清理独立测试数据，输出 JSON 与 Markdown。默认不调用在线模型，显式增加 `--include-online-llm` 会产生一次可能收费的聊天请求。
+
+```bash
+docker compose up -d --wait mysql redis
+uv run --locked --group dev --no-group ml python scripts/verify_live_stack.py
+```
 
 ## Windows 快速开始
 

@@ -87,7 +87,10 @@ def test_metrics_admin_only_and_no_secrets(monkeypatch):
         response = client.get(path)
         assert response.status_code == 200
         data = response.json()
-        assert set(data) == {"cache", "lock", "rate_limit", "features"}
+        assert set(data) == {"cache", "lock", "rate_limit", "features",
+                             "circuit_breakers", "model_router", "guardrails"}
+        assert data["guardrails"]["enabled"] == settings.input_guardrail_enabled
+        assert "fallback" in data["model_router"]
         assert not data["cache"]["enabled"] and data["lock"]["backend"]
         assert data["features"]["hitl_ticket_write_enabled"] is settings.hitl_ticket_write_enabled
         assert data["rate_limit"]["user_rpm"] == settings.rate_limit_user_rpm

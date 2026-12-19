@@ -207,7 +207,32 @@ class LocalIndex:
                  "score": scores[i]} for i in order]
 
 
-def run_offline_ablation(root=DATA):
+def calibrate_threshold(scores_and_labels):
+    """Scan all distinct top scores. Missing hits always predict refusal."""
+    pairs = list(scores_and_labels)
+    grid = {score for score, _ in pairs if score is not None}
+    if not grid or not all(math.isfinite(score) for score in grid):
+        raise ValueError("expected finite development scores")
+    grid.add(math.nextafter(max(grid), math.inf))
+
+    def macro_f1(threshold):
+        counts = Counter((label, score is not None and score >= threshold) for score, label in pairs)
+        fp, fn = counts[False, True], counts[True, False]
+        return (prf(counts[True, True], fp, fn)["f1"] + prf(counts[False, False], fn, fp)["f1"]) / 2
+
+    return max(sorted(grid), key=macro_f1)
+
+
+def _calibrated_rrf(entry):
+    samples = entry["samples"]
+    threshold = calibrate_threshold((max(s["scores"], default=None), s["answerable"]) for s in samples)
+    adjusted = [{**s, "predicted": bool(s["scores"]) and max(s["scores"]) >= threshold} for s in samples]
+    return {**_report(adjusted, threshold),
+            "default": {"threshold": entry["threshold"], "overall": entry["overall"]},
+            "calibration": "开发集校准口径，非留出集泛化"}
+
+
+def run_offline_ablation(root=DATA, *, calibrate_rrf=True):
     docs, queries = load_dataset(root)
     index = LocalIndex(docs)
     results = {}
@@ -218,6 +243,8 @@ def run_offline_ablation(root=DATA):
             hits = index.search(q["query"], strategy)
             samples.append(_sample(q, hits, (time.perf_counter()-start)*1000, threshold))
         results[strategy] = _report(samples, threshold)
+    if calibrate_rrf:
+        results["hybrid_rrf"] = _calibrated_rrf(results["hybrid_rrf"])
     return {"mode": "offline_local_scorer", "strategies": results}
 
 
@@ -265,7 +292,15 @@ def markdown(report):
     lines = [f"mode={report['mode']}", ""]
     if report["mode"] == "offline_local_scorer":
         lines += ["本地合成评测，未调用 BGE-M3、Milvus 或在线重排服务。", ""]
-    lines += ["按策略固定判答阈值 " + " / ".join(
+    rrf = report["strategies"]["hybrid_rrf"]
+    if "default" in rrf:
+        def macro(row):
+            return (row["refusal"]["f1"] + row["answerability"]["f1"]) / 2
+
+        lines += [rrf["calibration"] + "。仅对 hybrid_rrf 最大化可答与拒答宏平均 F1。",
+                  f"RRF 默认阈值 {rrf['default']['threshold']}，校准阈值 {rrf['threshold']:.10f}。",
+                  f"宏平均 F1 从 {macro(rrf['default']['overall']):.5f} 变为 {macro(rrf['overall']):.5f}。", ""]
+    lines += ["按策略判答阈值 " + " / ".join(
         f"{s}={entry['threshold']}" for s, entry in report["strategies"].items()),
         "排序仅统计可回答题。分类按 P/R/F1 展示，分母为零时记 0。耗时单位为 ms。"]
 
@@ -276,7 +311,13 @@ def markdown(report):
         lines += ["", f"### {bucket} ({80 if bucket == 'overall' else BUCKETS[bucket]})", "",
                   "|策略|R@3|R@5|MRR@5|NDCG@5|可答 P/R/F1|拒答 P/R/F1|P50|P95|",
                   "|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        entries = []
         for strategy, entry in report["strategies"].items():
+            if "default" in entry and bucket == "overall":
+                entries.append((strategy + " (默认)", entry["default"]))
+                strategy += " (校准)"
+            entries.append((strategy, entry))
+        for strategy, entry in entries:
             row = entry["overall"] if bucket == "overall" else entry["buckets"][bucket]
             fields = [strategy, *(fmt(row[k]) for k in RANKS)]
             for key in ("answerability", "refusal"):

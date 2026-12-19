@@ -23,7 +23,7 @@ from app.api.extract import router as extract_router
 from app.api.feedback import router as feedback_router
 from app.api.jobs import router as jobs_router
 from app.api.kb import router as kb_router
-from app.api.observability import router as observability_router
+from app.api.observability import prometheus_metrics, router as observability_router
 from app.api.rageval import router as rageval_router
 from app.api.review import router as review_router
 from app.api.topics import router as topics_router
@@ -158,6 +158,7 @@ app.include_router(acceptance_router)
 app.include_router(kb_router)
 app.include_router(rageval_router)
 app.include_router(observability_router)
+app.add_api_route("/metrics", prometheus_metrics, methods=["GET"], include_in_schema=False)
 app.include_router(admin_router)
 app.include_router(jobs_router)
 

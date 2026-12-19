@@ -13,6 +13,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.types import Command
 
 from app.config import settings
+from app.core.guardrails import prepare_user_input
 from app.core import hitl, summarizer
 from app.core.locks import ConversationBusy, get_lock_backend
 from app.core.observability import attach_observability
@@ -90,12 +91,23 @@ def _config(cid: int) -> dict:
 async def init_graph() -> None:
     """lifespan 起:开持久 checkpointer + setup + 编译图。"""
     global _graph, _cm
-    _cm = AsyncSqliteSaver.from_conn_string(settings.checkpointer_db_path)
+    if settings.checkpointer_backend == "redis":
+        if not settings.redis_url.strip():
+            raise ValueError("Redis checkpointer requires REDIS_URL")
+        from app.core.redis_client import create_redis_client
+        from app.graph.checkpointer import AsyncRedisSaver
+        _cm = AsyncRedisSaver(create_redis_client())
+    else:
+        _cm = AsyncSqliteSaver.from_conn_string(settings.checkpointer_db_path)
     checkpointer = await _cm.__aenter__()
-    await checkpointer.setup()
-    # ch09:编译时挂一次 Langfuse 回调,全图自动 trace(未配置时原样返回,零依赖)
-    _graph = attach_observability(build_graph(checkpointer=checkpointer))
-    logger.info("图已编译,checkpointer=%s", settings.checkpointer_db_path)
+    try:
+        await checkpointer.setup()
+        # ch09:编译时挂一次 Langfuse 回调,全图自动 trace(未配置时原样返回,零依赖)
+        _graph = attach_observability(build_graph(checkpointer=checkpointer))
+    except BaseException:
+        await close_graph()
+        raise
+    logger.info("图已编译,checkpointer=%s", settings.checkpointer_backend)
 
 
 async def close_graph() -> None:
@@ -240,6 +252,8 @@ async def _post_turn_maintenance(cid: int, state: dict | None = None,
         async with asyncio.timeout(allowance):
             if state is None:
                 state = await _final_state(cid)
+            if (state.get("task_context") or {}).get("termination_reason") == "input_guardrail_blocked":
+                return
             if summary_upto is None:
                 summary_upto = state.get("summary_upto_msg_id", 0)
             if layer1_from is None:
@@ -502,7 +516,7 @@ async def _bounded_run(user_id: str, conversation_id: int | None, *, message=Non
                 logger.info("execution_summary conv=%s metrics=%s", cid, _summary(scope))
 
 async def run_turn(user_id, message, conversation_id) -> dict:
-    return await _bounded_run(user_id, conversation_id, message=message)
+    return await _bounded_run(user_id, conversation_id, message=prepare_user_input(message))
 
 
 async def resume_turn(conversation_id: int, resume_value, *, user_id: str) -> dict:
@@ -592,7 +606,7 @@ async def _bounded_stream(user_id: str, conversation_id: int | None, *, message=
                 logger.info("execution_summary conv=%s metrics=%s", cid, _summary(scope))
 
 async def stream_turn(user_id, message, conversation_id) -> AsyncIterator[dict]:
-    async with aclosing(_bounded_stream(user_id, conversation_id, message=message)) as source:
+    async with aclosing(_bounded_stream(user_id, conversation_id, message=prepare_user_input(message))) as source:
         async for event in source:
             yield event
 

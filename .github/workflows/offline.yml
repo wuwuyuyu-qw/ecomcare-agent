@@ -23,3 +23,24 @@ jobs:
         run: uv sync --locked --group dev --no-group ml --no-install-package pymilvus --no-install-package milvus-lite
       - name: Offline allowlisted tests, no provider credentials
         run: .venv/bin/python -B scripts/check_agent_core.py --tests-only --compatible-course
+      - name: Offline M1–M5 regression suite
+        env:
+          PYTHONPATH: '.'
+          CHAT_MODEL: offline
+          CHAT_BASE_URL: http://127.0.0.1:9/v1
+          CHAT_API_KEY: offline
+          EMBED_API_KEY: offline
+          RERANK_API_KEY: offline
+          DATABASE_URL: mysql+asyncmy://offline@127.0.0.1:9/never_connect
+        run: >-
+          uv run --locked --group dev --no-group ml python -m pytest
+          tests/core/test_conversation_lock.py
+          tests/core/test_rate_limit.py
+          tests/core/test_cache.py
+          tests/core/test_latency_opt.py
+          tests/core/test_hitl_idempotency.py
+          tests/core/test_rag_ablation.py
+          tests/core/test_checkpointer_redis.py
+          tests/core/test_resilience_router.py
+          tests/core/test_guardrails_judge.py
+          -v

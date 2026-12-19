@@ -274,6 +274,7 @@ async def classify_intent(state, config=None) -> dict:
     tag_intent(model_intent, conf)  # The model's confidence belongs to its own label.
     return {"intent": intent, "intent_confidence": effective_confidence, "route": route,
             "trace": {"intent": intent, "intent_confidence": effective_confidence, "route": route,
+                      **{k: r[k] for k in ("model", "routed_tier") if k in r},
                       "model_intent": model_intent, "model_intent_confidence": conf,
                       "route_override_reason": override if model_intent != intent else None}}
 
@@ -474,7 +475,15 @@ def _task_for_state(state) -> dict:
 
 
 async def task_entry(state) -> dict:
+    from app.core.guardrails import BLOCKED, inspect_user_input
     context = _task_for_state(state)
+    if settings.input_guardrail_enabled and (
+        _user_text(state) == BLOCKED or not inspect_user_input(_user_text(state)).allowed
+    ):
+        return {"task_context": task_context.finish(context, "input_guardrail_blocked",
+                                                   decision="deny", decision_source="task_entry"),
+                "answer": "为保护账户安全，请仅描述您本人订单的售后或物流问题。",
+                "suggested_actions": [], "trace": {"input_guardrail_blocked": True}}
     if context.get("cancelled"):
         answer = "已取消本次查询，尚未提交任何处理申请。"
         return {"task_context": task_context.finish(context, "cancelled", decision="cancelled",
@@ -553,17 +562,22 @@ async def main_agent(state, config=None) -> dict:
     # Reuse the existing explicit provider adapter, including final prose:
     # changing mode after non-thinking tool calls fails this provider's API.
     thinking = _agent_thinking_enabled(state, msgs)
-    model = get_chat_model(streaming=True, thinking=thinking)
-    if tools:
-        # A final answer is admissible only after requested ready checks have
-        # been attempted. The model still chooses which ready tool and args.
-        model = model.bind_tools(tools, **({"tool_choice": "required"} if allowed is not None else {}))
+    from app.core.model_router import invoke_with_fallback
+
+    async def invoke(**kwargs):
+        model = get_chat_model(streaming=True, thinking=thinking, **kwargs)
+        if tools:
+            # Keep the same mandatory read checks on either provider.
+            model = model.bind_tools(tools, **({"tool_choice": "required"} if allowed is not None else {}))
+        return await model.ainvoke(msgs, config)
+
     from app.core import budget
     input_limit = budget.resolve_window() - settings.max_output_tokens - settings.budget_safety_margin
     if memory.count_tokens(msgs) + settings.system_prompt_tokens > input_limit:
         return await budget_reply({**state, "task_context": task_context.finish(context, "context_budget_exceeded")})
     _log_model_context(state, msgs)   # ch07:摘要+滑窗进日志,验收 tail -f 可见
-    ai: AIMessage = await model.ainvoke(msgs, config)
+    backup = (lambda: invoke(slot="fallback_chat")) if settings.fallback_chat_model else None
+    ai: AIMessage = await invoke_with_fallback("chat_primary", invoke, "chat_fallback", backup)
     if not thinking and ai.tool_calls:
         ai = ai.model_copy(update={"response_metadata": {
             **ai.response_metadata, "mewhelp_tool_thinking_disabled": True}})

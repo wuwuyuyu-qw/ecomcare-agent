@@ -139,6 +139,9 @@ def set_rate_limiter_for_test(backend: RateLimiterBackend | None) -> None:
     _backend = backend
 
 
+decision_counts = {scope: dict(allowed=0, rejected=0) for scope in ("user", "global")}
+
+
 async def enforce_rate_limit(principal: Principal = Depends(require_principal)) -> None:
     if not settings.rate_limit_enabled:
         return
@@ -146,6 +149,8 @@ async def enforce_rate_limit(principal: Principal = Depends(require_principal)) 
     for key, limit in ((f"user:{principal.user_id}", settings.rate_limit_user_rpm),
                        ("global", settings.rate_limit_global_rpm)):
         decision = await backend.check(key, limit, settings.rate_limit_window_seconds)
+        scope = "global" if key == "global" else "user"
+        decision_counts[scope]["allowed" if decision.allowed else "rejected"] += 1
         if not decision.allowed:
             raise HTTPException(
                 status_code=429, detail="请求过于频繁，请稍后重试",

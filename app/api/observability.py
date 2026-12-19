@@ -145,9 +145,16 @@ async def overview() -> dict:
 @router.get("/runtime-metrics")
 async def runtime_metrics():
     """本进程计数和配置白名单。关闭的可选后端不触发初始化。"""
-    from app.core import cache, locks, rate_limit
+    from app.core import cache, guardrails, locks, rate_limit
+    from app.core.model_router import router_metrics
+    from app.core.resilience import breaker_snapshots
 
     return {
+        "circuit_breakers": breaker_snapshots(),
+        "model_router": router_metrics.snapshot(),
+        "guardrails": {"enabled": settings.input_guardrail_enabled,
+                       "pii_redaction_enabled": settings.pii_redaction_enabled,
+                       "blocks": guardrails.block_counts.copy()},
         "cache": {"enabled": settings.cache_enabled,
                   "backend": type(cache.get_cache_backend()).__name__ if settings.cache_enabled else None,
                   **cache.metrics.snapshot()},
@@ -161,3 +168,38 @@ async def runtime_metrics():
                      "hitl_ticket_write_enabled": settings.hitl_ticket_write_enabled,
                      "subquery_max_concurrency": settings.subquery_max_concurrency},
     }
+
+
+async def prometheus_metrics():
+    """Expose only fixed labels and per-process numeric samples."""
+    from fastapi import Response
+    from app.core import cache, guardrails, rate_limit
+    from app.core.model_router import router_metrics
+    from app.core.resilience import SERVICE_NAMES, breaker_snapshots
+
+    lines = []
+
+    def family(name, samples, kind="counter"):
+        metric = "ecomcare_" + name
+        lines.append(f"# TYPE {metric} {kind}")
+        for labels, value in samples:
+            lines.append(f"{metric}{{{labels}}} {value}")
+
+    counts = cache.metrics.snapshot()
+    family("cache_requests_total", (
+        (f'tier="{tier}",outcome="{outcome}"', counts[f"{tier}_{key}"])
+        for tier in ("emb", "rag")
+        for outcome, key in (("hit", "hits"), ("miss", "misses"), ("coalesced", "coalesced"))))
+    family("rate_limit_decisions_total", (
+        (f'scope="{scope}",outcome="{outcome}"', value)
+        for scope, decisions in rate_limit.decision_counts.items() for outcome, value in decisions.items()))
+    states = {"closed": 0, "half_open": 1, "open": 2}
+    breakers = breaker_snapshots()
+    family("circuit_breaker_state", (
+        (f'name="{name}"', states[breakers.get(name, {}).get("state", "closed")])
+        for name in SERVICE_NAMES), "gauge")
+    family("model_router_events_total", (
+        (f'event="{event}"', value) for event, value in router_metrics.snapshot().items()))
+    family("guardrail_blocks_total", (
+        (f'rule="{rule}"', value) for rule, value in guardrails.block_counts.items()))
+    return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")

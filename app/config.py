@@ -2,6 +2,8 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -72,6 +74,9 @@ class Settings(BaseSettings):
     model_price_currency: str = "CNY"
     # token 花销不在环里卡:那是成本控制,归 ch09 跟 Langfuse 的账一起看。
     # tokens_used 仍逐步累加,进 trace 供排障和统计,只是不再当停止条件。
+    checkpointer_backend: Literal["sqlite", "redis"] = "sqlite"
+    checkpointer_redis_ttl_seconds: int = Field(default=604800, ge=300, le=2592000)
+    checkpointer_key_prefix: str = "ecomcare:ckpt:"
     checkpointer_db_path: str = "data/ch05_checkpoints.sqlite"  # LangGraph checkpointer(data/*.db* 已 gitignore)
     # 会话租约锁:多 Worker 部署时填 Redis 地址启用分布式锁(lease lock),
     # 留空则退回进程内锁,保持单机/离线演示与测试的原有行为。
@@ -90,7 +95,17 @@ class Settings(BaseSettings):
     rag_cache_ttl_seconds: int = Field(default=1800, ge=30, le=86400)
     cache_max_memory_entries: int = Field(default=2048, ge=64, le=100000)
     cache_key_prefix: str = "ecomcare:cache:"
-    # ch06 意图识别模型配置(先求准:默认大模型;降级路仅种子,本章不实现运行时)
+    circuit_breaker_enabled: bool = False
+    cb_failure_threshold: int = Field(default=5, ge=2, le=50)
+    cb_recovery_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)
+    cb_half_open_max_calls: int = Field(default=2, ge=1, le=10)
+    fallback_chat_model: str = ""
+    fallback_chat_base_url: str = ""
+    fallback_chat_api_key: str = ""
+    rerank_fallback_to_hybrid: bool = True
+    input_guardrail_enabled: bool = False
+    pii_redaction_enabled: bool = False
+    # 意图分类默认只使用主模型，cost 模式允许小模型先判。
     # 意图识别、摘要各是一个模型槽位:三项留空就跟 CHAT 用同一家,
     # 想把某个用途换到别家上游(比如摘要走更便宜的托管方)才填这两组。
     intent_base_url: str = ""         # 空=回落 chat_base_url
@@ -98,9 +113,9 @@ class Settings(BaseSettings):
     summary_base_url: str = ""        # 空=回落 chat_base_url
     summary_api_key: str = ""         # 空=回落 chat_api_key
     intent_model: str = ""            # 意图识别模型名;空=回落 chat_model
-    intent_small_model: str = ""      # 降级路小模型(种子,未接运行时)
-    intent_mode: str = "accuracy"     # accuracy=只用大模型;cost=小模型判→低置信升级大模型(未实现)
-    intent_conf_threshold: float = 0.6  # cost 模式升级阈值(种子)
+    intent_small_model: str = ""
+    intent_mode: Literal["accuracy", "cost"] = "accuracy"
+    intent_conf_threshold: float = Field(default=0.6, ge=0, le=1)
     # ch07 会话上下文管理(滑窗 + 异步摘要)
     context_window_max_tokens: int = 0    # 滑窗 token 上限。0=按 core/budget 的预算算,
                                           # 填非 0 则手动覆盖(回滚用)
