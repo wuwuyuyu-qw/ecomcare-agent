@@ -37,7 +37,9 @@ async def chat(req: ChatRequest, principal: Principal = Depends(require_principa
         try:
             async with aclosing(runtime.stream_turn(principal.user_id, req.message, req.conversation_id)) as events:
                 async for ev in events:
-                    if ev["type"] == "tool":
+                    if ev["type"] == "progress":
+                        yield _sse({"event": "progress", "stage": ev["stage"], "label": ev["label"]})
+                    elif ev["type"] == "tool":
                         yield _sse({"event": "tool", "name": ev["name"], "ok": ev.get("ok")})
                     elif ev["type"] == "delta":
                         yield _sse({"delta": ev["text"]})

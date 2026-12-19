@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.core import llm
 from app.config import settings
-from app.core.execution import current_execution, record_tool_event, utc_now
+from app.core.execution import current_execution, record_tool_event, trace_span, utc_now
 from app.core import policy_runtime
 from app.graph import task_context as tasks
 from app.logistics_agent.decision import decide_logistics, delivery_claim_type
@@ -124,6 +124,7 @@ def _attach_provenance(evidence: list[dict], context: dict) -> list[dict]:
     return evidence
 
 
+@trace_span("logistics_extract")
 async def extract_logistics(state: dict) -> dict:
     """Task-scoped claims may help comprehension; verified identity stays separate."""
     context = _task(state)
@@ -240,6 +241,7 @@ async def _draft_summary(claim: str, evidence: list[dict], fallback: str) -> tup
         return fallback, "fallback"
 
 
+@trace_span("logistics_investigate")
 async def investigate_logistics(state: dict) -> dict:
     """真实执行读工具；故障不作正常件/异常件猜测，保留逐步取证记录。"""
     oid = state.get("logistics_order_id", "")

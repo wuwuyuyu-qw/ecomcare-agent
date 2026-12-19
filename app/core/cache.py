@@ -108,6 +108,8 @@ class AsyncSingleflight:
                 del self._flights[key]
                 if not flight.task.done():
                     flight.task.cancel()
+                    # 最后一个等待者负责等回源协程清理完成，保留原始取消原因。
+                    await asyncio.gather(flight.task, return_exceptions=True)
 
 
 @contextmanager
@@ -265,22 +267,21 @@ async def cached_embeddings(
         metrics.emb_coalesced += 1
 
     if missing:
-        if len(missing) == 1:
-            vectors = await _flights.run(missing[0], load, on_coalesced=joined)
-        else:
-            vectors = await load()
+        # 相同的有序缺失批次也合并，避免冷启动时多个请求重复预编码。
+        flight_key = missing[0] if len(missing) == 1 else "batch:" + _digest(json.dumps(missing))
+        vectors = await _flights.run(flight_key, load, on_coalesced=joined)
         found.update(zip(missing, vectors))
     return [found[key].copy() for key in keys]
 
 
-async def cached_retrieval(
-    *, collection: str, strategy: str, top_k: int, category: str | None,
-    query: str, bm25_text: str, loader: Callable[[], Awaitable[list[dict]]],
-) -> list[dict]:
-    version = await get_kb_version(collection)
+async def lookup_retrieval(
+    *, version: int | None, collection: str, strategy: str, top_k: int, category: str | None,
+    query: str, bm25_text: str,
+) -> tuple[str | None, list[dict] | None]:
+    """分离查缓存与回源，供多子句请求先确定待编码的文本。"""
     if version is None or version < 1:
         metrics.rag_misses += 1
-        return await loader()
+        return None, None
     digest = _digest(query + "\x00" + bm25_text)
     key = (f"{settings.cache_key_prefix}rag:v{version}:{collection}:"
            f"{strategy}:{top_k}:{category or '*'}:{digest}")
@@ -288,8 +289,15 @@ async def cached_retrieval(
     hits = await backend.get_json(key)
     if isinstance(hits, list) and all(isinstance(h, dict) for h in hits):
         metrics.rag_hits += 1
-        return hits  # 内存后端已深拷贝，Redis 后端每次独立反序列化。
+        return key, hits
     metrics.rag_misses += 1
+    return key, None
+
+
+async def load_retrieval(key: str | None, loader: Callable[[], Awaitable[list[dict]]]) -> list[dict]:
+    if key is None:
+        return await loader()
+    backend = get_cache_backend()
 
     async def load():
         result = await loader()
@@ -301,3 +309,13 @@ async def cached_retrieval(
         metrics.rag_coalesced += 1
 
     return await _flights.run(key, load, on_coalesced=joined)
+
+
+async def cached_retrieval(
+    *, collection: str, strategy: str, top_k: int, category: str | None,
+    query: str, bm25_text: str, loader: Callable[[], Awaitable[list[dict]]],
+) -> list[dict]:
+    key, hits = await lookup_retrieval(
+        version=await get_kb_version(collection), collection=collection, strategy=strategy,
+        top_k=top_k, category=category, query=query, bm25_text=bm25_text)
+    return hits if hits is not None else await load_retrieval(key, loader)

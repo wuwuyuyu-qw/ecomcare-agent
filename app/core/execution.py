@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -32,6 +32,7 @@ class ExecutionScope:
     first_visible_content_ms: int | None = None
     termination_reason: str = ""
     initial_context: dict = field(default_factory=dict, repr=False)
+    stage_timings: list[dict] = field(default_factory=list)
 
     def summary(self, prices: dict | None = None, currency: str = "CNY") -> dict:
         entries, inputs, outputs, measured, priced, cost = [], 0, 0, 0, 0, 0.0
@@ -67,7 +68,8 @@ class ExecutionScope:
                 "cost_kind": "estimate_from_reported_usage_and_configured_prices",
                 "scope": "foreground_provider_calls_observed_by_this_request",
                 "excluded": ["background_summary", "unreported_provider_internal_retries"],
-                "tool_events": list(self.tool_events)}
+                "tool_events": list(self.tool_events),
+                "stage_timings": list(self.stage_timings)}
 
 
 _CURRENT: ContextVar[ExecutionScope | None] = ContextVar("mewhelp_execution", default=None)
@@ -75,6 +77,32 @@ _CURRENT: ContextVar[ExecutionScope | None] = ContextVar("mewhelp_execution", de
 
 def current_execution() -> ExecutionScope | None:
     return _CURRENT.get()
+
+
+def record_span(stage: str, duration_ms: int, meta: dict | None = None) -> None:
+    scope = current_execution()
+    if scope is None:
+        return
+    # 阶段名由调用点固定，元数据只允许已知的数值计数，不序列化异常或业务输入。
+    meta = meta or {}
+    safe = {k: meta[k] for k in ("batch_size", "top_k", "hit_count")
+            if type(meta.get(k)) is int}
+    scope.stage_timings.append({"stage": stage, "duration_ms": duration_ms,
+                                "ok": meta.get("ok") is not False, "meta": safe})
+
+
+@asynccontextmanager
+async def trace_span(stage: str, meta: dict | None = None):
+    if current_execution() is None:
+        yield
+        return
+    start = time.monotonic()
+    ok = False
+    try:
+        yield
+        ok = True
+    finally:
+        record_span(stage, int((time.monotonic() - start) * 1000), {**(meta or {}), "ok": ok})
 
 
 async def finish_cancellation(operation):

@@ -14,7 +14,7 @@ from app.core import coref
 from app.core import intent as intent_mod
 from app.core import memory
 from app.core import query_understanding, selfcheck, evidence_selection
-from app.core.execution import current_execution, record_tool_event, utc_now
+from app.core.execution import current_execution, record_tool_event, trace_span, utc_now
 from app.core import policy_runtime
 from app.core.confidence import compute_evidence_confidence, snapshot_from_hits
 from app.core.llm import get_chat_model
@@ -190,6 +190,7 @@ async def fallback_reply(state) -> dict:
             "trace": {"route": "fallback"}}
 
 
+@trace_span("resolve_reference")
 async def resolve_reference(state) -> dict:
     """指代消解 + Query 改写(合一):吃最近几轮历史把半截话补成完整问句;已完整则透传。
     写 resolved_query,供 classify_intent 与 refund_flow 检索共用(意图识别不再改写)。"""
@@ -205,7 +206,7 @@ async def resolve_reference(state) -> dict:
                         and isinstance(messages[0], HumanMessage)
                         and not state.get("summary") and not state.get("summary_upto_msg_id")
                         and not state.get("layer1_from_msg_id"))
-    if settings.skip_coref_without_history and no_prior_context:
+    if (settings.skip_coref_without_history or settings.fast_path_routing_enabled) and no_prior_context:
         return {"resolved_query": query, "trace": {"coref": "skipped_no_history",
                 "coref_model_attempted": False, "coref_skip_reason": "single_current_user_message"}}
     resolved = await coref.resolve(query, history)
@@ -213,6 +214,7 @@ async def resolve_reference(state) -> dict:
     return {"resolved_query": resolved, "trace": {"coref": mode, "coref_model_attempted": True}}
 
 
+@trace_span("classify_intent")
 async def classify_intent(state, config=None) -> dict:
     """意图四件套:八类 + confidence + 「其他」兜底。吃 resolved_query(空则回落原话)+ 最近历史
     判当前意图(应对物流→退款→物流漂移)。把归属出口 route 落进 State(供 _agent_messages 判注入、
@@ -224,10 +226,19 @@ async def classify_intent(state, config=None) -> dict:
         return {"intent": result["intent"], "intent_confidence": result["confidence"], "route": route,
                 "request_triage": {**result, "route": route},
                 "trace": {"route": route, "triage_status": result["status"], "triage_checks": result["checks"]}}
+    fast_path = settings.fast_path_routing_enabled and not settings.compound_agent_enabled
+    override = logistics_route_override(_user_text(state)) if fast_path else None
+    if override:
+        route = route_by_intent({**state, "intent": "物流"})
+        return {"intent": "物流", "intent_confidence": None, "route": route,
+                "trace": {"intent": "物流", "intent_confidence": None, "route": route,
+                          "route_override_reason": override, "intent_fast_path": True,
+                          "intent_model_attempted": False}}
     query = state.get("resolved_query") or _user_text(state)
     r = await intent_mod.classify(query, _history_text(state))
     model_intent, conf = r["intent"], r["confidence"]
-    override = logistics_route_override(_user_text(state))
+    if not fast_path:
+        override = logistics_route_override(_user_text(state))
     intent = "物流" if override else model_intent
     effective_confidence = None if intent != model_intent else conf
     route = route_by_intent({**state, "intent": intent})
@@ -238,6 +249,7 @@ async def classify_intent(state, config=None) -> dict:
                       "route_override_reason": override if model_intent != intent else None}}
 
 
+@trace_span("retrieve_knowledge")
 async def retrieve_knowledge(state) -> dict:
     """知识类强制检索(复用 ch03/04 检索器):产出编号证据 + 证据强弱信号。
     ch09 把 ch05 最简机械闸升级成正式置信度闸(四信号加权,阈值评估集校准),
@@ -480,6 +492,7 @@ def _agent_thinking_enabled(state: dict, messages: list) -> bool:
         for m in messages)
 
 
+@trace_span("main_agent")
 async def main_agent(state, config=None) -> dict:
     """ReAct 推理步:调模型(带工具),累加 steps 与 token 消耗。
     注:streaming=True 下 ChatOpenAI 默认不回传 usage_metadata;usage 回传已在
@@ -527,6 +540,7 @@ async def main_agent(state, config=None) -> dict:
             "tokens_used": state.get("tokens_used", 0) + used}
 
 
+@trace_span("agent_tools")
 async def agent_tools(state) -> dict:
     """Read-only action step with task scope, call budgets and validated facts."""
     last = state["messages"][-1]
@@ -641,6 +655,7 @@ async def legacy_confirmed_tools(state) -> dict:
     return out
 
 
+@trace_span("evidence_guard")
 async def evidence_guard(state) -> dict:
     """Release the final answer only after deterministic evidence preconditions."""
     context = _task_for_state(state)

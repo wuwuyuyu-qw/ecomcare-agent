@@ -2,10 +2,12 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
+import asyncio
 import re
 
 from app.config import settings
 from app.core import cache, embeddings, rerank
+from app.core.execution import trace_span
 from app.kb import milvus_client
 
 _CLAUSE = re.compile(r"[,，;；?？。]")
@@ -89,60 +91,91 @@ async def search_knowledge(
     top_k = top_k or settings.rerank_top_k
     bt = bm25_text or query  # BM25 检索文本;dense 始终用干净的 query
 
-    # 一问多意图:按子句各检索一遍再轮转合并,免得一个意图把名额占满(见 split_clauses)
-    if split and settings.subquery_split:
-        clauses = split_clauses(query)
-        if len(clauses) >= 2:
-            per = [await search_knowledge(c, strategy=strategy, top_k=top_k,
-                                          category=category, client=client,
-                                          collection=collection, split=False, use_cache=use_cache)
-                   for c in clauses]
-            return _merge_round_robin(per)[:top_k]
+    clauses = split_clauses(query) if split and settings.subquery_split else [query]
+    cacheable = settings.cache_enabled and use_cache and client is None
+    if len(clauses) == 1:
+        if cacheable:
+            return await cache.cached_retrieval(
+                collection=collection, strategy=strategy, top_k=top_k, category=category,
+                query=query, bm25_text=bt,
+                loader=lambda: _search_leaf(query, strategy, top_k, category, client, collection, bt))
+        return await _search_leaf(query, strategy, top_k, category, client, collection, bt)
 
-    if settings.cache_enabled and use_cache and client is None:
-        return await cache.cached_retrieval(
-            collection=collection, strategy=strategy, top_k=top_k, category=category,
-            query=query, bm25_text=bt,
-            loader=lambda: _search_leaf(query, strategy, top_k, category, client, collection, bt))
-    return await _search_leaf(query, strategy, top_k, category, client, collection, bt)
+    unique = list(dict.fromkeys(clauses))
+    keys = {}
+    results = {}
+    semaphore = asyncio.Semaphore(settings.subquery_max_concurrency)
+
+    if cacheable:
+        version = await cache.get_kb_version(collection)
+
+        async def lookup(c):
+            async with semaphore:
+                key, hits = await cache.lookup_retrieval(
+                    version=version, collection=collection, strategy=strategy, top_k=top_k,
+                    category=category, query=c, bm25_text=c)
+                keys[c] = key
+                if hits is not None:
+                    results[c] = hits
+
+        await _gather_cancel_on_error(lookup(c) for c in unique)
+
+    missing = [c for c in unique if c not in results]
+    vectors = {}
+    if missing and strategy in ("vector", "hybrid", "hybrid_rerank"):
+        async with trace_span("rag_embedding", {"batch_size": len(missing)}):
+            vectors = dict(zip(missing, await embeddings.embed_texts(missing), strict=True))
+
+    async def retrieve(c):
+        async with semaphore:
+            return await cache.load_retrieval(
+                keys.get(c), lambda: _search_leaf(c, strategy, top_k, category, client, collection,
+                                                  c, precomputed_vector=vectors.get(c)))
+
+    fetched = await _gather_cancel_on_error(retrieve(c) for c in missing)
+    results.update(zip(missing, fetched))
+    # 按原始子句顺序轮转，重复子句复用结果，不按完成顺序排序。
+    return _merge_round_robin([results[c] for c in clauses])[:top_k]
+
+
+async def _gather_cancel_on_error(coros):
+    """gather 默认会让兄弟任务继续运行；失败或取消后先收尾再传播原异常。"""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _search_leaf(query: str, strategy: str, top_k: int, category: str | None,
-                       client, collection: str, bt: str) -> list[dict]:
-    if strategy == "bm25":
-        def work():
-            c = client or milvus_client.get_client()
-            milvus_client.ensure_collection(c, collection=collection)
-            return milvus_client.bm25_search(c, bt, top_k, category, collection)
-        return await milvus_client.acall(work)
-
-    if strategy == "vector":
-        vec = await embeddings.embed_query(query)
-
-        def work():
-            c = client or milvus_client.get_client()
-            milvus_client.ensure_collection(c, collection=collection)
-            return milvus_client.dense_search(c, vec, top_k, category, collection)
-        return await milvus_client.acall(work)
-
-    # hybrid / hybrid_rerank:dense 用 query 向量、BM25 用 bt,先混合召回 recall_top_k
-    vec = await embeddings.embed_query(query)
+                       client, collection: str, bt: str,
+                       precomputed_vector: list[float] | None = None) -> list[dict]:
+    vec = precomputed_vector
+    if strategy != "bm25" and vec is None:
+        async with trace_span("rag_embedding", {"batch_size": 1}):
+            vec = await embeddings.embed_query(query)
 
     def work():
         c = client or milvus_client.get_client()
         milvus_client.ensure_collection(c, collection=collection)
+        if strategy == "bm25":
+            return milvus_client.bm25_search(c, bt, top_k, category, collection)
+        if strategy == "vector":
+            return milvus_client.dense_search(c, vec, top_k, category, collection)
         return milvus_client.hybrid_search(
             c, vec, bt, settings.recall_top_k, settings.recall_top_k, category, collection)
-    hits = await milvus_client.acall(work)
 
+    async with trace_span("rag_milvus", {"top_k": top_k}):
+        hits = await milvus_client.acall(work)
+    if strategy in ("bm25", "vector"):
+        return hits
     if strategy == "hybrid":
         return hits[:top_k]
 
-    # hybrid_rerank:对召回结果精排(rerank 走上游 async,不进 Milvus 线程)
     docs = [f"{h['question']} {h['answer']}" for h in hits]
-    ranked = await rerank.rerank(query, docs, top_n=top_k)
-    out = []
-    for idx, score in ranked:
-        h = dict(hits[idx]); h["rerank_score"] = score
-        out.append(h)
-    return out
+    async with trace_span("rag_rerank", {"hit_count": len(hits)}):
+        ranked = await rerank.rerank(query, docs, top_n=top_k)
+    return [{**hits[idx], "rerank_score": score} for idx, score in ranked]

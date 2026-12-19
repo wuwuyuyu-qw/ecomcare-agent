@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     rerank_top_k: int = 10        # 精排出 Top-10
     subquery_split: bool = True   # 一问多意图时按子句拆开各检索一遍再轮转合并(见 retrieval)
     rerank_min_score: float = 0.3 # 重排最高分低于此 → 检索证据低,拒答
+    subquery_max_concurrency: int = Field(default=4, ge=1, le=16)
+    fast_path_routing_enabled: bool = False
+    stream_progress_events_enabled: bool = False
     # ch05 图编排
     max_agent_steps: int = 6              # ReAct 环最大步数(封顶,超则兜底)
     turn_timeout_seconds: float = Field(default=120.0, gt=0, le=600)

@@ -57,7 +57,9 @@ async def resume_action(req: ResumeRequest, principal: Principal = Depends(requi
         try:
             async with aclosing(runtime.stream_resume(req.conversation_id, resume_value, user_id=principal.user_id)) as events:
                 async for ev in events:
-                    if ev["type"] == "tool":
+                    if ev["type"] == "progress":
+                        yield _sse({"event": "progress", "stage": ev["stage"], "label": ev["label"]})
+                    elif ev["type"] == "tool":
                         yield _sse({"event": "tool", "name": ev["name"], "ok": ev.get("ok")})
                     elif ev["type"] == "delta":
                         yield _sse({"delta": ev["text"]})

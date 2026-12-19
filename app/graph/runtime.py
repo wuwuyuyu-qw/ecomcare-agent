@@ -17,7 +17,10 @@ from app.core import summarizer
 from app.core.locks import ConversationBusy, get_lock_backend
 from app.core.observability import attach_observability
 from app.core import budget, memory
-from app.core.execution import UsageCollector, current_execution, execution_scope, remaining_seconds, utc_now, record_stream_event
+from app.core.execution import (
+    UsageCollector, current_execution, execution_scope, record_stream_event,
+    remaining_seconds, trace_span, utc_now,
+)
 from app.db import repository
 from app.graph.build import build_graph
 from app.graph import task_context
@@ -27,6 +30,13 @@ logger = logging.getLogger(__name__)
 # Model tokens are withheld until evidence_guard has approved the complete text.
 # A retracted answer cannot undo facts already shown to the customer.
 ANSWER_NODES: set[str] = set()
+_PROGRESS_LABELS = {
+    "resolve_reference": "正在理解问题",
+    "retrieve_knowledge": "正在检索知识库",
+    "retrieve_policy": "正在检索知识库",
+    "logistics_investigate": "正在核验订单与物流",
+    "agent_tools": "正在调用业务工具",
+}
 # 确定性节点把答复写在 state['answer'],整块作为 delta 吐出
 DETERMINISTIC_ANSWER_NODES = {"script_reply", "complaint_reply", "fallback_reply",
                               "logistics_extract", "logistics_investigate", "evidence_guard", "task_entry", "compound_prepare"}
@@ -61,7 +71,9 @@ async def assert_conversation_owner(conversation_id: int, user_id: str):
 async def _conversation_guard(cid: int):
     # 会话互斥委托给可插拔锁后端(app/core/locks):单机默认进程内锁,
     # 配置 redis_url 后即为跨 Worker 的 Redis 租约锁。
-    async with get_lock_backend().acquire(cid):
+    async with AsyncExitStack() as stack:
+        async with trace_span("lock_acquire"):
+            await stack.enter_async_context(get_lock_backend().acquire(cid))
         yield
 
 
@@ -290,6 +302,8 @@ async def _stream_events(cid: int, stream_source) -> AsyncIterator[dict]:
                 for node, upd in chunk.items():
                     if not isinstance(upd, dict):
                         continue
+                    if settings.stream_progress_events_enabled and node in _PROGRESS_LABELS:
+                        yield {"type": "progress", "stage": node, "label": _PROGRESS_LABELS[node]}
                     if node == "log" and isinstance(upd.get("task_context"), dict):
                         terminal_context = upd["task_context"]
                     if node in {"logistics_extract", "logistics_investigate", "task_entry"} and upd.get("logistics_decision"):
