@@ -28,7 +28,7 @@ from app.api.rageval import router as rageval_router
 from app.api.review import router as review_router
 from app.api.topics import router as topics_router
 from app.config import settings
-from app.core import cache, hitl, locks, rate_limit
+from app.core import cache, event_bus, hitl, locks, rate_limit
 from app.graph import runtime
 
 # 让 app.* 的 INFO 日志可见(uvicorn 默认不给 app 记录器配 INFO handler,
@@ -80,6 +80,7 @@ async def lifespan(app: FastAPI):
         rate_limit.init_rate_limiter()
         cache.init_cache_backend()
         hitl.init_confirmation_store()
+        await event_bus.init_event_bus()
         await runtime.init_graph()
         app.state.graph_ready = True
         yield
@@ -95,7 +96,8 @@ async def lifespan(app: FastAPI):
                 await asyncio.gather(embeddings.close_client(), rerank.close_client())
             finally:
                 await asyncio.gather(locks.close_lock_backend(), rate_limit.close_rate_limiter(),
-                                     cache.close_cache_backend(), hitl.close_confirmation_store())
+                                     cache.close_cache_backend(), hitl.close_confirmation_store(),
+                                     event_bus.close_event_bus())
 
 
 def _check_context_budget() -> None:

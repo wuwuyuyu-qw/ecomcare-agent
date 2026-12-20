@@ -48,26 +48,36 @@ class ToolRun:
     business_status: str = "ok"  # 函数返回成功≠业务成功
 
 
+def _repair(schema: dict, args: dict, reason: str) -> str:
+    # Only local schema constants can enter this response. Never echo instances.
+    result = {"error": "参数校验未通过", "reason": reason, "repair": "按工具定义修正参数，缺少信息先追问，不要编造。"}
+    missing = [name for name in schema.get("required", []) if name not in args]
+    allowed = {name: field["enum"] for name, field in schema.get("properties", {}).items()
+               if name in args and "enum" in field and args[name] not in field["enum"]}
+    if missing:
+        result["missing_fields"] = missing
+    if allowed:
+        result["allowed_values"] = allowed
+    return json.dumps(result, ensure_ascii=False)
+
+
 def validate_args(spec: ToolSpec, args: dict) -> str | None:
-    """按 JSON Schema 校验模型给的参数;返回人类可读错误(None=通过)。agent_tools 复用它
-    判「create_ticket 参数齐不齐、要不要弹确认卡」。"""
+    """Return a safe JSON repair hint or None. Keep the existing confirmation gate."""
     try:
         contracts.validate_input(spec.name, args)
-    except contracts.ContractError as e:
-        return str(e)
+    except contracts.ContractError as exc:
+        return _repair(contracts.trusted_input_schema(spec.name), args, str(exc))
     contracts.check_schema_refs(spec.json_schema)
     Draft202012Validator.check_schema(spec.json_schema)
     err = best_match(Draft202012Validator(spec.json_schema).iter_errors(args))
     if err is None:
         return None
-    # jsonschema 的原始 message 会包含用户参数/外部 schema，不进入模型或审计。
     messages = {"required": "缺少必需字段", "type": "参数类型不正确",
                 "enum": "参数不在允许取值中", "additionalProperties": "包含未允许的字段",
                 "minLength": "参数过短", "maxLength": "参数过长",
                 "pattern": "参数格式不正确"}
-    path = re.sub(r"[^A-Za-z0-9_.$\[\]-]", "?", err.json_path)[:80]
-    where = f"(字段 {path})" if path != "$" else ""
-    return f"{messages.get(err.validator, '参数不符合定义')}{where}"
+    schema = spec.json_schema if spec.source == "builtin" else contracts.trusted_input_schema(spec.name)
+    return _repair(schema, args, messages.get(err.validator, "参数不符合定义"))
 
 
 def _timeout_of(spec: ToolSpec) -> float:
@@ -161,6 +171,27 @@ async def _audit(conversation_id, tool_call_id, name, spec: ToolSpec | None, arg
     remaining = _remaining(deadline)
     if remaining is not None and remaining <= 0:
         return  # deadline后只留结构化日志，不让审计拖长本轮
+    if settings.async_event_bus_enabled:
+        from hashlib import sha256
+        from uuid import uuid4
+        from app.core.event_bus import DomainEvent, get_event_bus
+        try:
+            event = DomainEvent(uuid4().hex, "tool_audit", {
+                "conversation_id": conversation_id or None,
+                "tool_call_id": sha256(tool_call_id.encode()).hexdigest() if tool_call_id else None,
+                "tool_name": spec.name if spec else "unknown",
+                "tool_source": spec.source if spec else "builtin",
+                "mcp_server": spec.mcp_server if spec else None,
+                "status": status, "error_message": error_message,
+                "retry_count": retry_count, "duration_ms": duration_ms})
+            await asyncio.wait_for(get_event_bus().publish(event),
+                                   timeout=min(2.0, remaining) if remaining is not None else 2.0)
+            return
+        except Exception as exc:
+            logger.warning("audit_publish_failed type=%s", type(exc).__name__)
+            remaining = _remaining(deadline)
+            if remaining is not None and remaining <= 0:
+                return
     safe_summary = None
     if result_summary:
         try:
@@ -273,7 +304,7 @@ async def execute_tool_call(
         return await finish(False, "工具暂时不可用:参数定义异常，请如实告知用户。",
                             "失败", error_code="invalid_tool_schema", business_status="untrusted")
     if verr is not None:
-        return await finish(False, f"参数校验未通过:{verr}。请修正参数;缺少的信息先向用户追问，不要编造。",
+        return await finish(False, verr,
                             "校验拦下", error_code="invalid_arguments")
 
     # ③ 权限门:写操作必须带确认令牌(interrupt 确认后由 agent_tools 传入),模型绕不过

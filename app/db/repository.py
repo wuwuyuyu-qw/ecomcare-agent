@@ -67,6 +67,16 @@ async def append_message(
         return msg.id
 
 
+async def get_user_message_text(conversation_id: int, message_id: int) -> str:
+    """Resolve a low-confidence reference without putting user text on the bus."""
+    async with db.async_session() as s:
+        text = await s.scalar(select(Message.content).where(
+            Message.id == message_id, Message.conversation_id == conversation_id, Message.role == "user"))
+        if text is None:
+            raise LookupError("missing user message")
+        return text
+
+
 async def list_messages(conversation_id: int) -> list[Message]:
     async with db.async_session() as s:
         result = await s.execute(

@@ -15,7 +15,7 @@ from app.core import coref, hitl
 from app.core import intent as intent_mod
 from app.core import memory
 from app.core import query_understanding, selfcheck, evidence_selection
-from app.core.execution import current_execution, record_tool_event, trace_span, utc_now
+from app.core.execution import _gather_cancel_on_error, current_execution, record_tool_event, trace_span, utc_now
 from app.core import policy_runtime
 from app.core.confidence import compute_evidence_confidence, snapshot_from_hits
 from app.core.llm import get_chat_model
@@ -135,7 +135,7 @@ async def retrieve_policy(state) -> dict:
         async with semaphore:
             return await retrieval.search_knowledge(q, strategy="hybrid_rerank", bm25_text=q)
 
-    for hits in await retrieval._gather_cancel_on_error(search(q) for q in queries):
+    for hits in await _gather_cancel_on_error(search(q) for q in queries):
         for h in hits:
             cur = merged.get(h["id"])
             if cur is None or h["rerank_score"] > cur["rerank_score"]:
@@ -208,10 +208,21 @@ async def fallback_reply(state) -> dict:
     # 这是"真缺知识"的强信号);没走检索(非知识路兜底,fallback_source 为空)=NULL。
     walked_retrieval = bool(state.get("fallback_source"))
     snapshot = state.get("retrieved_snapshot") or ([] if walked_retrieval else None)
-    await repository.insert_low_confidence(
-        state.get("conversation_id"), _user_text(state), source, reason,
-        retrieved_chunks=snapshot,
-    )
+    queued = False
+    if settings.async_event_bus_enabled:
+        from app.core.event_bus import DomainEvent, get_event_bus
+        mid = next((m.id for m in reversed(state.get("messages", [])) if isinstance(m, HumanMessage)), None)
+        if mid and mid.startswith("db-") and mid[3:].isdigit():
+            try:
+                await get_event_bus().publish(DomainEvent(f"low:{mid}", "low_confidence", {
+                    "conversation_id": state.get("conversation_id"), "message_id": int(mid[3:]),
+                    "source": source, "confidence": state.get("evidence_confidence", 0.0)}))
+                queued = True
+            except Exception as exc:
+                logger.warning("low_confidence_publish_failed type=%s", type(exc).__name__)
+    if not queued:
+        await repository.insert_low_confidence(
+            state.get("conversation_id"), _user_text(state), source, reason, retrieved_chunks=snapshot)
     gate = state.get("trace", {}).get("evidence_gate")
     text = evidence_selection.abstention_text(gate["status"]) if gate else FALLBACK_REPLY
     return {"answer": text,
@@ -553,11 +564,21 @@ async def main_agent(state, config=None) -> dict:
         return await budget_reply({**state, "task_context": context})
     # Remote tools and compound investigations stay read-only.
     allowed = compound.available_tools(state, context) if compound.active(state) else None
-    tools = [s.tool for s in specs if s.name != "submit_refund"
+    candidates = [s for s in specs if s.name != "submit_refund"
              and ((s.permission == "read" and s.name != "create_ticket")
                   or (s.name == "create_ticket" and s.source == "builtin"
                       and s.permission == "write" and _tickets_enabled(state)))
              and (allowed is None or s.name in allowed) and not triage.guard_call(state, s.name)]
+    if (settings.tool_router_enabled and not compound.active(state)
+            and len(candidates) > settings.tool_router_top_k):
+        from app.tools.tool_router import select_tools
+        query = _user_text(state)
+        core = {"query_order"}
+        if _tickets_enabled(state) and re.search("人工|工单", query):
+            core = {"create_ticket"} if settings.tool_router_top_k == 1 else core | {"create_ticket"}
+        candidates = select_tools(query, candidates, top_k=settings.tool_router_top_k,
+                                  always_include=core).selected
+    tools = [s.tool for s in candidates]
     msgs = _agent_messages(state)
     # Reuse the existing explicit provider adapter, including final prose:
     # changing mode after non-thinking tool calls fails this provider's API.
@@ -616,9 +637,50 @@ async def _ticket_call(tc, cid, uid, specs, context):
     if (approval == (record, True) and isinstance(decision, dict)
             and decision.get("confirmed") is True):
         with hitl.bind_write_execution(uid, key, digest):
-            return await engine.execute_tool_call(tc, cid, specs, confirmed=True, user_id=uid)
+            run = await engine.execute_tool_call(tc, cid, specs, confirmed=True, user_id=uid)
+        if settings.async_event_bus_enabled and run.ok and (run.data or {}).get("ticket_no"):
+            from app.core.event_bus import DomainEvent, get_event_bus
+            try:
+                await get_event_bus().publish(DomainEvent(f"ticket:{key}", "ticket_created",
+                                                          {"conversation_id": cid}))
+            except Exception as exc:
+                logger.warning("ticket_event_failed type=%s", type(exc).__name__)
+        return run
     return await engine.execute_tool_call(tc, cid, specs, confirmed=False, user_id=uid,
                                           deny_note="用户未确认建单，本轮不得再次发起。")
+
+
+def _preflight(state, context, tc, specs):
+    name = tc.get("name", "")
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    spec = specs.get(name)
+    limits = context.get("budgets", {})
+    counts = limits.get("repeated_signatures", {})
+    signature = task_context.tool_signature(name, args)
+    code = (triage.guard_call(state, name) or compound.guard_call(state, context, name)
+            or task_context.guard_tool_call(context, name, args))
+    if context.get("termination_reason") in {"forbidden", "tool_budget_exceeded", "repeated_call_limit"}:
+        code = "task_already_stopped"
+    ticket = (name == "create_ticket" and _tickets_enabled(state) and spec is not None
+              and spec.source == "builtin" and spec.permission == "write")
+    if not ticket and (name in {"create_ticket", "submit_refund"} or (spec and spec.permission != "read")):
+        code = "write_service_not_ready"
+    if ticket and any(a.get("tool") == name and a.get("kind") == "tool_result"
+                      and a.get("business_status") in {"ok", "forbidden", "transient_failure"}
+                      for a in context.get("actions", [])):
+        code = "ticket_already_handled"
+    if limits.get("tool_calls", 0) >= limits.get("max_tool_calls", settings.max_task_tool_calls):
+        code = "tool_budget_exceeded"
+    if counts.get(signature, 0) >= limits.get("max_identical_tool_calls", settings.max_identical_tool_calls):
+        code = "repeated_call_limit"
+    return name, args, ticket, code
+
+
+def _blocked_tool(tc, name, code):
+    record_tool_event(name, ok=False, error_code=code)
+    return ToolMessage(content=json.dumps({"error": code,
+        "message": "本次调用未执行；缺信息请追问，前置证据不足请先核验，不能宣称动作完成。"}, ensure_ascii=False),
+        tool_call_id=tc["id"], name=name, status="error")
 
 
 @trace_span("agent_tools")
@@ -630,49 +692,56 @@ async def agent_tools(state) -> dict:
     specs = {s.name: s for s in await registry.get_all_specs()}   # ch08:执行侧同样现拉
     context = _task_for_state(state)
 
+    calls = last.tool_calls
+    parallel = (settings.parallel_tool_calls_enabled and len(calls) >= 2
+                and all(tc["name"] not in registry.WRITE_TOOLS | {"submit_refund"}
+                        and tc["name"] in specs and specs[tc["name"]].permission == "read" for tc in calls))
+    # Single-call batches preserve serial dependencies and LangGraph interrupt/resume.
+    batches = [calls] if parallel else ([tc] for tc in calls)
     tool_msgs = []
-    for tc in last.tool_calls:
-        name = tc.get("name", "")
-        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-        spec = specs.get(name)
-        limits = context.get("budgets", {})
-        counts = limits.get("repeated_signatures", {})
-        signature = task_context.tool_signature(name, args)
-        code = (triage.guard_call(state, name) or compound.guard_call(state, context, name)
-                or task_context.guard_tool_call(context, name, args))
-        if context.get("termination_reason") in {"forbidden", "tool_budget_exceeded", "repeated_call_limit"}:
-            code = "task_already_stopped"
-        ticket = (name == "create_ticket" and _tickets_enabled(state) and spec is not None
-                  and spec.source == "builtin" and spec.permission == "write")
-        if not ticket and (name in {"create_ticket", "submit_refund"} or (spec and spec.permission != "read")):
-            code = "write_service_not_ready"
-        if ticket and any(a.get("tool") == name and a.get("kind") == "tool_result"
-                          and a.get("business_status") in {"ok", "forbidden", "transient_failure"}
-                          for a in context.get("actions", [])):
-            code = "ticket_already_handled"
-        if limits.get("tool_calls", 0) >= limits.get("max_tool_calls", settings.max_task_tool_calls):
-            code = "tool_budget_exceeded"
-        if counts.get(signature, 0) >= limits.get("max_identical_tool_calls", settings.max_identical_tool_calls):
-            code = "repeated_call_limit"
-        if code:
+    for batch in batches:
+        planned = []
+        for tc in batch:
+            name, args, ticket, code = _preflight(state, context, tc, specs)
+            if parallel and not code:
+                spec = specs[name]
+                if registry.permission_for(name, source=spec.source, mcp_server=spec.mcp_server) != "read":
+                    code = "tool_not_allowed"
+                elif spec.source == "mcp" and not contracts.has_contract(name):
+                    code = "missing_tool_contract"
             if code in {"tool_budget_exceeded", "repeated_call_limit"}:
                 context = task_context.finish(context, code)
-            tool_msgs.append(ToolMessage(content=json.dumps({"error": code,
-                "message": "本次调用未执行；缺信息请追问，前置证据不足请先核验，不能宣称动作完成。"}, ensure_ascii=False),
-                tool_call_id=tc["id"], name=name, status="error"))
-            context = task_context.record_action(context, {"kind": "blocked_call", "tool": name, "error_code": code})
-            record_tool_event(name, ok=False, error_code=code)
-            continue
-        context = task_context.consume_tool(context, name, args)
-        if ticket:
-            run = await _ticket_call(tc, cid, uid, specs, context)
-        else:
-            run = await engine.execute_tool_call(tc, cid, specs, user_id=uid)
-        context["updated_at"] = utc_now()
-        context = task_context.record_tool_result(context, name, args, run.data, run.business_status)
-        tool_msgs.append(run.tool_message)
-        if run.business_status == "forbidden" and not ticket:
-            context = task_context.finish(context, "forbidden")
+            if not code:
+                context = task_context.consume_tool(context, name, args)
+            planned.append((tc, name, args, ticket, code))
+
+        if parallel:
+            semaphore = asyncio.Semaphore(settings.tool_max_concurrency)
+
+            async def read(call):
+                async with semaphore:
+                    return await engine.execute_tool_call(call, cid, specs, user_id=uid)
+
+            completed = iter(await _gather_cancel_on_error(
+                read(tc) for tc, _, _, _, code in planned if not code))
+
+        for tc, name, args, ticket, code in planned:
+            if code:
+                tool_msgs.append(_blocked_tool(tc, name, code))
+                context = task_context.record_action(
+                    context, {"kind": "blocked_call", "tool": name, "error_code": code})
+                continue
+            if parallel:
+                run = next(completed)
+            elif ticket:
+                run = await _ticket_call(tc, cid, uid, specs, context)
+            else:
+                run = await engine.execute_tool_call(tc, cid, specs, user_id=uid)
+            context["updated_at"] = utc_now()
+            context = task_context.record_tool_result(context, name, args, run.data, run.business_status)
+            tool_msgs.append(run.tool_message)
+            if run.business_status == "forbidden" and not ticket:
+                context = task_context.finish(context, "forbidden")
     return {"messages": tool_msgs, "task_context": context}
 
 

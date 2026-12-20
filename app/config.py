@@ -95,6 +95,21 @@ class Settings(BaseSettings):
     rag_cache_ttl_seconds: int = Field(default=1800, ge=30, le=86400)
     cache_max_memory_entries: int = Field(default=2048, ge=64, le=100000)
     cache_key_prefix: str = "ecomcare:cache:"
+    async_event_bus_enabled: bool = False
+    event_bus_stream_key: str = "ecomcare:events"
+    event_bus_dlq_key: str = "ecomcare:events:dlq"
+    event_bus_group: str = "ecomcare-workers"
+    event_bus_max_retries: int = Field(default=3, ge=1, le=10)
+    event_bus_maxlen: int = Field(default=10000, ge=100, le=1000000)
+    event_bus_claim_idle_ms: int = Field(default=30000, ge=100, le=600000)
+    semantic_cache_enabled: bool = False
+    semantic_cache_threshold: float = Field(default=0.93, ge=0.70, le=0.999)
+    semantic_cache_max_entries: int = Field(default=512, ge=16, le=10000)
+    semantic_cache_ttl_seconds: int = Field(default=1800, ge=30, le=86400)
+    tool_router_enabled: bool = False
+    tool_router_top_k: int = Field(default=5, ge=1, le=50)
+    parallel_tool_calls_enabled: bool = False
+    tool_max_concurrency: int = Field(default=4, ge=1, le=16)
     circuit_breaker_enabled: bool = False
     cb_failure_threshold: int = Field(default=5, ge=2, le=50)
     cb_recovery_timeout_seconds: float = Field(default=30.0, ge=1.0, le=600.0)

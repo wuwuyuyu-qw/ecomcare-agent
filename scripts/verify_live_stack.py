@@ -128,6 +128,36 @@ async def hitl_check(client, prefix):
     raise VerificationFailure("replay")
 
 
+async def streams_check(client, prefix):
+    from app.core.event_bus import DomainEvent, RedisStreamEventBus
+
+    bus = RedisStreamEventBus(client, stream_key=prefix + "events", dlq_key=prefix + "dlq",
+                              group="verify", max_retries=3)
+    await bus.ensure_group()
+    delivered = []
+
+    async def handle(event):
+        delivered.append((event.event_id, event.attempt))
+
+    async def poison(event):
+        await handle(event)
+        raise ValueError("synthetic failure")
+
+    for _ in range(2):
+        await bus.publish(DomainEvent("same", "probe", {}))
+    await bus.consume_once("A", handle)
+    require(delivered == [("same", 0)], "stream dedup")
+    await bus.publish(DomainEvent("bad", "probe", {}))
+    for _ in range(3):
+        await bus.consume_once("A", poison)
+    require(delivered[1:] == [("bad", i) for i in range(3)], "retry attempts")
+    rows = await bus.list_dlq()
+    require(len(rows) == 1 and rows[0]["event_id"] == "bad", "DLQ")
+    require(await bus.replay_dlq(rows[0]["id"]) and not await bus.list_dlq(), "DLQ replay")
+    require(await bus.consume_once("B", handle) == 1 and delivered[-1] == ("bad", 0), "redelivery")
+    require((await client.xpending(bus.stream_key, bus.group))["pending"] == 0, "stream ACK")
+
+
 async def redis_probe(check):
     from app.config import settings
     from app.core.redis_client import create_redis_client
@@ -205,7 +235,7 @@ async def verify(include_online_llm=False):
             if isinstance(exc, VerificationFailure):
                 checks[name]["check"] = str(exc)
 
-    for check in (lock_check, limit_check, cache_check, checkpoint_check, hitl_check):
+    for check in (lock_check, limit_check, cache_check, checkpoint_check, hitl_check, streams_check):
         await run("redis_" + check.__name__.removesuffix("_check"), redis_probe(check))
     await run("mysql_ticket", mysql_check())
     if include_online_llm:

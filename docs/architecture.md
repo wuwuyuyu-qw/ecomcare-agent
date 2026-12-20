@@ -27,7 +27,7 @@
 - MySQL 保存消息与审计，SQLite 保存演示认证。检查点默认使用 SQLite，多实例可选共享 Redis。跨库没有统一事务，所有实例仍须独立校验身份和会话归属。
 - 直接建单和退款入口保持关闭。只有显式开启 HITL 后，非复合任务的内置建单工具才可通过用户确认写入。
 
-## M1–M5 源码与运行约束
+## M1–M6 源码与运行约束
 
 ### M1 并发与缓存
 
@@ -74,17 +74,21 @@
 
 **开发集校准口径，非留出集泛化**　[离线消融](../scripts/run_rag_ablation.py) 枚举不同最高分和全拒答边界，无命中始终拒答，最大化可答与拒答的宏平均 F1。80 题上 RRF 阈值从 0.03 调到约 0.0327868852，拒答 F1 从 0.118 升至 0.256，可答 F1 从 0.895 降到 0.760，宏平均从 0.50638 升至 0.50837。排序不变，生产参数不变。加 `--fixed-rrf` 可复现原结果。
 
+### M6 事件投递、语义缓存与工具调度
+
+[全景图、取舍与基准](interview-architecture.md) 说明四个独立开关、死信重放、公共知识缓存边界和只读工具调度。所有开关默认关闭。
+
 ### 复现与验收
 
-按 [README](../README.md) 初始化环境。Push 与 PR 按 [offline.yml](../.github/workflows/offline.yml) 先执行兼容门禁，再执行九文件套件。离线复现命令如下。
+按 [README](../README.md) 初始化环境。Push 与 PR 按 [offline.yml](../.github/workflows/offline.yml) 先执行兼容门禁，再执行十二文件套件。离线复现命令如下。
 
 ```bash
 uv run --locked --group dev --no-group ml python -B scripts/check_agent_core.py --tests-only --compatible-course
-uv run --locked --group dev --no-group ml pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py -v
+uv run --locked --group dev --no-group ml python -m pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py tests/core/test_event_bus.py tests/core/test_semantic_cache_tool_router.py tests/core/test_parallel_tools.py -v
 uv run --locked --group dev --no-group ml python scripts/run_rag_ablation.py --mode offline
 ```
 
-本机已完成建表与 [HITL 迁移](../sql/ch11-hitl-idempotency.sql) 后，将 Redis 和 MySQL 地址设为回环地址，运行 [verify_live_stack.py](../scripts/verify_live_stack.py)。脚本检查续租与防误删、滑动窗口、缓存换代、跨实例中断恢复、令牌防重放和工单唯一写入。每次使用独立 Redis 前缀和随机用户，结束时按范围清理，失败返回非零。异常中断时可按 `ecomcare:verify:` 前缀及合成用户核对残留。输出默认打印到终端，可指定 `--output-json` 和 `--output-markdown`。仅显式附加 `--include-online-llm` 时发起可能收费的聊天请求。
+本机已完成建表与 [HITL 迁移](../sql/ch11-hitl-idempotency.sql) 后，将 Redis 和 MySQL 地址设为回环地址，运行 [verify_live_stack.py](../scripts/verify_live_stack.py)。脚本检查续租与防误删、滑动窗口、缓存换代、跨实例中断恢复、令牌防重放、Streams 消费与死信重放和工单唯一写入。每次使用独立 Redis 前缀和随机用户，结束时按范围清理，失败返回非零。异常中断时可按 `ecomcare:verify:` 前缀及合成用户核对残留。输出默认打印到终端，可指定 `--output-json` 和 `--output-markdown`。仅显式附加 `--include-online-llm` 时发起可能收费的聊天请求。
 
 ```bash
 docker compose up -d --wait mysql redis

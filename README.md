@@ -64,7 +64,9 @@ flowchart TD
 
 政策版本、审批、正文哈希及适用条件检查属于额外约束，不等于任意政策资格或自然语言断言都已证明。[贡献与验证边界](docs/contributions.md)。
 
-## 生产级工程升级（M1–M5）
+## 生产级工程升级（M1–M6）
+
+[架构全景与面试复盘](docs/interview-architecture.md) 包含请求链路、九项架构取舍、离线回归与模拟基准。
 
 - **M1** 配置 `REDIS_URL` 后启用分布式会话租约锁。滑动窗口限流和 Embedding/RAG 缓存分别通过 `RATE_LIMIT_ENABLED`、`CACHE_ENABLED` 开启。留空 Redis 地址时各进程独立计数和缓存。
 - **M2** 多子句先查缓存，批量编码缺失文本，再按 `SUBQUERY_MAX_CONCURRENCY` 有界检索。快速路由和 SSE 进度事件默认关闭。请求摘要的 `stage_timings` 记录各阶段耗时。
@@ -72,6 +74,8 @@ flowchart TD
 - **M4** 管理员可从 `GET /api/observability/runtime-metrics` 查看当前进程的缓存、锁、限流和功能配置。[独立合成评测集](data/rag_ablation/manifest.json) 包含 40 条文档与 80 题，数值条款仅供实验，不得导入生产知识库。
 
 - **M5** 多 Worker 可将会话锁、检查点和确认令牌放在共享 Redis。意图模型支持按置信度升级，主助手可切备用模型，Rerank 故障可退回混合召回。入口提供注入检查和敏感号码脱敏。评测增加位置对调、Cohen’s κ 和 RRF 阈值扫描。Prometheus 可抓取 `GET /metrics`，部署时请限制抓取来源。
+
+- **M6** 四项能力默认关闭。将 `ASYNC_EVENT_BUS_ENABLED` 设为 `true` 后可使用 Redis Streams 与管理员死信队列。无 Redis 时使用进程内队列。公共知识库 L2 需要同时开启 `CACHE_ENABLED` 和 `SEMANTIC_CACHE_ENABLED`。`TOOL_ROUTER_ENABLED` 控制候选工具裁剪，`PARALLEL_TOOL_CALLS_ENABLED` 控制同轮只读并发，含写入的轮次保留原确认流程。
 
 ### 配置与复现
 
@@ -81,7 +85,7 @@ flowchart TD
 
 ```bash
 uv run --locked --group dev --no-group ml python -B scripts/check_agent_core.py --tests-only --compatible-course
-uv run --locked --group dev --no-group ml pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py -v
+uv run --locked --group dev --no-group ml python -m pytest tests/core/test_conversation_lock.py tests/core/test_rate_limit.py tests/core/test_cache.py tests/core/test_latency_opt.py tests/core/test_hitl_idempotency.py tests/core/test_rag_ablation.py tests/core/test_checkpointer_redis.py tests/core/test_resilience_router.py tests/core/test_guardrails_judge.py tests/core/test_event_bus.py tests/core/test_semantic_cache_tool_router.py tests/core/test_parallel_tools.py -v
 uv run --locked --group dev --no-group ml python scripts/bench_latency.py --mode simulated --requests 30 --concurrency 10
 uv run --locked --group dev --no-group ml python scripts/run_rag_ablation.py --mode offline
 ```

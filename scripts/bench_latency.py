@@ -131,6 +131,7 @@ async def _simulate(optimized, requests, concurrency, delays):
         for name, value in dict(cache_enabled=optimized, fast_path_routing_enabled=optimized,
                                 subquery_split=True, subquery_max_concurrency=4,
                                 compound_agent_enabled=False, skip_coref_without_history=False,
+                                semantic_cache_enabled=False, circuit_breaker_enabled=False,
                                 langfuse_public_key="", redis_url="").items():
             replace(settings, name, value)
         replace(cache, "_backend", cache.InMemoryTTLCache())
@@ -151,6 +152,105 @@ async def _simulate(optimized, requests, concurrency, delays):
         return {**result, **counts, **stats, "coalesced": stats["emb_coalesced"] + stats["rag_coalesced"]}
 
 
+async def _semantic_benchmark():
+    """Fixed synthetic vectors isolate the cache path from embedding quality."""
+    from app.config import settings
+    from app.core import cache, retrieval, semantic_cache
+    pairs = [("运费规则", "配送费用怎么算"), ("退货期限", "多久之内能退货"),
+             ("会员权益", "开通会员有哪些好处"), ("开具发票", "如何申请电子发票"),
+             ("保修范围", "哪些损坏可以保修"), ("积分有效期", "积分会过期吗"),
+             ("换货条件", "什么情况能换货"), ("优惠券叠加", "多张券能一起用吗"),
+             ("包邮地区", "哪些地方免邮"), ("支付方式", "支持哪些付款渠道")]
+    vectors = {}
+    for i, (original, rewrite) in enumerate(pairs):
+        axis = [float(j == i) for j in range(len(pairs))]
+        vectors[original] = axis + [0.]
+        vectors[rewrite] = axis + [.2]
+
+    async def embed(text):
+        return vectors[text]
+
+    async def run(enabled):
+        calls = 0
+
+        async def milvus(fn):
+            nonlocal calls
+            calls += 1
+            return [{"id": calls, "question": "示例", "answer": "公开条款"}]
+
+        with patch.object(settings, "semantic_cache_enabled", enabled), \
+             patch.object(cache, "_backend", cache.InMemoryTTLCache()), \
+             patch.object(cache, "metrics", cache.CacheMetrics()), \
+             patch.object(retrieval.milvus_client, "acall", milvus):
+            for question, _ in pairs:
+                await retrieval.search_knowledge(question, strategy="vector", split=False)
+            for i, (_, rewrite) in enumerate(pairs):
+                hits = await retrieval.search_knowledge(rewrite, strategy="vector", split=False)
+                if enabled and hits[0]["id"] != i+1:
+                    raise RuntimeError("unexpected semantic match")
+            return {"hits": cache.metrics.rag_semantic_hits, "milvus_calls": calls}
+
+    with patch.object(settings, "cache_enabled", True), patch.object(retrieval.embeddings, "embed_query", embed), \
+         patch.object(semantic_cache, "public_cache", semantic_cache.SemanticCache(threshold=.93)):
+        return {"pairs": len(pairs), "l1": await run(False), "l2": await run(True)}
+
+
+def _routing_benchmark():
+    from app.tools import tool_router
+    from app.tools.registry import ToolSpec
+
+    topics = ["发票", "会员", "积分", "物流", "保修", "退货", "支付", "运费", "优惠券", "库存"]
+    actions = ["进度", "费用", "适用条件", "历史记录", "异常处理"]
+    specs = [ToolSpec(f"lookup_{i}_{j}", f"查询{topic}相关的{action}",
+                      {"type": "object", "properties": {"keyword": {"type": "string", "description": topic}}},
+                      None, "read", "builtin")
+             for i, topic in enumerate(topics) for j, action in enumerate(actions)]
+    cases = [("发票开到哪一步了", 0), ("我的会员需要交多少费用", 6), ("积分能抵扣的条件", 12),
+             ("想看看之前的物流记录", 18), ("保修异常怎么处理", 24), ("退货办完了没", 25),
+             ("查一下支付手续费", 31), ("运费减免条件", 37), ("优惠券使用历史", 43), ("库存不对怎么处理", 49)]
+    hits = original = selected = 0
+    with patch.object(tool_router, "tool_router_metrics", tool_router.ToolRouterMetrics()):
+        for query, target in cases:
+            result = tool_router.select_tools(query, specs, top_k=5)
+            hits += specs[target] in result.selected
+            original += result.original_schema_tokens
+            selected += result.selected_schema_tokens
+    return {"tools": len(specs), "queries": len(cases), "recall_at_5": hits / len(cases),
+            "original_tokens": original / len(cases), "selected_tokens": selected / len(cases),
+            "saved_fraction": 1 - selected / original}
+
+
+async def _parallel_benchmark():
+    from unittest.mock import AsyncMock
+    from langchain_core.messages import AIMessage
+    from app.config import settings
+    from app.graph import nodes
+    from app.tools.registry import ToolSpec
+
+    async def read(args):
+        await asyncio.sleep(.08)
+        return {"available": True}
+
+    specs = [ToolSpec(f"read_{i}", "模拟只读查询", {"type": "object"},
+                      SimpleNamespace(ainvoke=read), "read", "builtin") for i in range(3)]
+    calls = [{"name": spec.name, "args": {}, "id": str(i)} for i, spec in enumerate(specs)]
+    state = {"user_id": "synthetic", "messages": [AIMessage(content="", tool_calls=calls)]}
+    times = {False: [], True: []}
+    with patch.object(nodes.registry, "get_all_specs", AsyncMock(return_value=specs)), \
+         patch.object(nodes.engine, "_audit", AsyncMock()), patch.object(settings, "tool_max_concurrency", 3):
+        for _ in range(5):
+            for enabled in times:
+                with patch.object(settings, "parallel_tool_calls_enabled", enabled):
+                    start = time.perf_counter()
+                    result = await nodes.agent_tools(state)
+                    times[enabled].append((time.perf_counter()-start)*1000)
+                    if ([m.tool_call_id for m in result["messages"]] != ["0", "1", "2"]
+                            or not all(m.status == "success" for m in result["messages"])):
+                        raise RuntimeError("unexpected tool result")
+    return {"rounds": 5, "delay_ms": 80, "serial_p50_ms": _percentile(times[False], 50),
+            "parallel_p50_ms": _percentile(times[True], 50)}
+
+
 async def run_simulated_benchmark(requests=40, concurrency=10, *, llm_ms=600, embedding_ms=150,
                                   milvus_ms=30, rerank_ms=250):
     delays = dict(llm=llm_ms, embedding=embedding_ms, milvus=milvus_ms, rerank=rerank_ms)
@@ -162,11 +262,14 @@ async def run_simulated_benchmark(requests=40, concurrency=10, *, llm_ms=600, em
                     DATABASE_URL="mysql+asyncmy://offline@127.0.0.1:9/offline", LANGFUSE_PUBLIC_KEY=""):
         baseline = await _simulate(False, requests, concurrency, delays)
         optimized = await _simulate(True, requests, concurrency, delays)
+        semantic = await _semantic_benchmark()
+        routing = _routing_benchmark()
+        parallel = await _parallel_benchmark()
     reductions = {k: 1 - optimized[k] / baseline[k] for k in baseline
                   if k.endswith("_calls") and baseline[k]}
     return {"mode": "simulated", "requests": requests, "concurrency": concurrency,
             "delays_ms": delays, "baseline": baseline, "optimized": optimized,
-            "call_reductions": reductions}
+            "call_reductions": reductions, "semantic": semantic, "routing": routing, "parallel": parallel}
 
 
 async def _chat(client, text, start):
@@ -230,6 +333,18 @@ def _table(report):
         else:
             change = f"{b/a-1:+.1%}" if a else "—"
             print(f"| {name} | {a} | {b} | {change} |")
+
+
+    sem, route, tools = report["semantic"], report["routing"], report["parallel"]
+    print("\n| 模拟专项 | 基线 | 启用后 |")
+    print("|---|---:|---:|")
+    print(f"| 同义改写命中率（{sem['pairs']} 对合成向量） | {sem['l1']['hits']/sem['pairs']:.1%} | "
+          f"{sem['l2']['hits']/sem['pairs']:.1%} |")
+    print(f"| Milvus 调用（含预热） | {sem['l1']['milvus_calls']} | {sem['l2']['milvus_calls']} |")
+    print(f"| 平均 Schema Token 估算（50 → 5） | {route['original_tokens']:.1f} | {route['selected_tokens']:.1f} |")
+    print(f"| Schema Token 节省率 | — | {route['saved_fraction']:.1%} |")
+    print(f"| Recall@5（{route['queries']} 题） | — | {route['recall_at_5']:.1%} |")
+    print(f"| 3 个只读工具 × 80 ms，5 轮 P50 (ms) | {tools['serial_p50_ms']} | {tools['parallel_p50_ms']} |")
 
 
 def main():

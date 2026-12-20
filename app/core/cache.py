@@ -168,6 +168,7 @@ class CacheMetrics:
     emb_misses: int = 0
     emb_coalesced: int = 0
     rag_hits: int = 0
+    rag_semantic_hits: int = 0
     rag_misses: int = 0
     rag_coalesced: int = 0
 
@@ -205,6 +206,8 @@ def get_cache_backend() -> CacheBackend:
 
 async def close_cache_backend() -> None:
     global _backend
+    from app.core.semantic_cache import public_cache
+    public_cache.clear()
     backend, _backend = _backend, None
     if backend is not None:
         with _best_effort("close"):
@@ -213,6 +216,8 @@ async def close_cache_backend() -> None:
 
 def set_cache_backend_for_test(backend: CacheBackend | None) -> None:
     global _backend
+    from app.core.semantic_cache import public_cache
+    public_cache.clear()
     _backend = backend
 
 

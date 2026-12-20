@@ -217,6 +217,11 @@ def has_contract(name: str) -> bool:
     return name in _RAW_MODELS
 
 
+def trusted_input_schema(name: str) -> dict:
+    model = _INPUT_MODELS.get(name)
+    return model.model_json_schema() if model else {}
+
+
 def validate_input(name: str, args: dict) -> None:
     """The server cannot relax locally registered tool inputs or accept identity injection."""
     model = _INPUT_MODELS.get(name)

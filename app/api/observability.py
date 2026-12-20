@@ -2,7 +2,7 @@
 # 后端八股网站：xiaolincoding.com
 # Agent网站：xiaolinnote.com
 # 简历模版：jianli.xiaolinnote.com
-"""「观测与成本」页的只读 API:ch09 那三张终端报表搬进后台,一页看齐、也能在页上重跑。
+"""「观测与成本」管理 API 与死信重放。ch09 那三张终端报表搬进后台,一页看齐、也能在页上重跑。
 
 三块各有自己的权威源,这里只负责端出去:
 
@@ -23,10 +23,11 @@
 import json
 import pathlib
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query
 
 from app.config import settings
-from app.core import jobs
+from app.core import event_bus, jobs
+from app.tools.tool_router import tool_router_metrics
 from app.core.confidence import W_KEY, W_MARGIN, W_TOP1, W_VALID
 from app.db import repository
 
@@ -150,6 +151,8 @@ async def runtime_metrics():
     from app.core.resilience import breaker_snapshots
 
     return {
+        "tool_router": {"enabled": settings.tool_router_enabled, **tool_router_metrics.snapshot()},
+        "event_bus": {"enabled": settings.async_event_bus_enabled, **event_bus.event_bus_metrics.snapshot()},
         "circuit_breakers": breaker_snapshots(),
         "model_router": router_metrics.snapshot(),
         "guardrails": {"enabled": settings.input_guardrail_enabled,
@@ -190,6 +193,7 @@ async def prometheus_metrics():
         (f'tier="{tier}",outcome="{outcome}"', counts[f"{tier}_{key}"])
         for tier in ("emb", "rag")
         for outcome, key in (("hit", "hits"), ("miss", "misses"), ("coalesced", "coalesced"))))
+    lines.append(f'ecomcare_cache_requests_total{{tier="rag",outcome="semantic_hit"}} {counts["rag_semantic_hits"]}')
     family("rate_limit_decisions_total", (
         (f'scope="{scope}",outcome="{outcome}"', value)
         for scope, decisions in rate_limit.decision_counts.items() for outcome, value in decisions.items()))
@@ -200,6 +204,28 @@ async def prometheus_metrics():
         for name in SERVICE_NAMES), "gauge")
     family("model_router_events_total", (
         (f'event="{event}"', value) for event, value in router_metrics.snapshot().items()))
+    family("tool_router_events_total", (
+        (f'event="{event}"', value) for event, value in tool_router_metrics.snapshot().items()))
+    family("event_bus_events_total", (
+        (f'event="{event}"', value) for event, value in event_bus.event_bus_metrics.snapshot().items()))
     family("guardrail_blocks_total", (
         (f'rule="{rule}"', value) for rule, value in guardrails.block_counts.items()))
     return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+def _admin_bus():
+    if not settings.async_event_bus_enabled:
+        raise HTTPException(503, "异步事件总线未开启")
+    return event_bus.get_event_bus()
+
+
+@router.get("/dlq")
+async def list_dlq(limit: int = Query(default=50, ge=1, le=200)):
+    return {"items": await _admin_bus().list_dlq(limit)}
+
+
+@router.post("/dlq/{entry_id}/replay")
+async def replay_dlq(entry_id: str):
+    if not await _admin_bus().replay_dlq(entry_id):
+        raise HTTPException(404, "死信不存在或已重放")
+    return {"replayed": True}

@@ -5,6 +5,7 @@ the task's logical tool/step budget remains in TaskContext.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -240,3 +241,15 @@ class UsageCollector(AsyncCallbackHandler):
     async def on_llm_error(self, error, *, run_id, **kwargs):
         info = self.runs.pop(str(run_id), {"stage": "chat", "model": "unknown"})
         self._record(info, None, failed=True)
+
+
+async def _gather_cancel_on_error(coros):
+    """gather 默认会让兄弟任务继续运行；失败或取消后先收尾再传播原异常。"""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise

@@ -5,8 +5,8 @@
 import asyncio
 
 from app.config import settings
-from app.core import cache, embeddings, rerank
-from app.core.execution import trace_span
+from app.core import cache, embeddings, rerank, semantic_cache
+from app.core.execution import _gather_cancel_on_error, trace_span
 from app.core.rag_merge import _merge_round_robin, split_clauses
 from app.kb import milvus_client
 
@@ -57,13 +57,38 @@ async def search_knowledge(
 
     clauses = split_clauses(query) if split and settings.subquery_split else [query]
     cacheable = settings.cache_enabled and use_cache and client is None
+    version = await cache.get_kb_version(collection) if cacheable else None
+    semantic = (cacheable and settings.semantic_cache_enabled and strategy != "bm25"
+                and semantic_cache.public_query(query) and semantic_cache.public_query(bt))
+
+    async def load(key, text, sparse, vector=None):
+        async def origin():
+            vec = vector
+            if semantic and key is not None:
+                namespace = (version, collection, strategy, top_k, category or "*")
+                if vec is None:
+                    async with trace_span("rag_embedding", {"batch_size": 1}):
+                        vec = await embeddings.embed_query(text)
+                cached = semantic_cache.public_cache.get(namespace, vec)
+                if cached is not None:
+                    return cached
+            hits = await _search_leaf(text, strategy, top_k, category, client, collection, sparse,
+                                      precomputed_vector=vec)
+            if semantic and key is not None:
+                semantic_cache.public_cache.put(namespace, vec, hits)
+            return hits
+
+        return await cache.load_retrieval(key, origin)
+
     if len(clauses) == 1:
+        key = None
         if cacheable:
-            return await cache.cached_retrieval(
-                collection=collection, strategy=strategy, top_k=top_k, category=category,
-                query=query, bm25_text=bt,
-                loader=lambda: _search_leaf(query, strategy, top_k, category, client, collection, bt))
-        return await _search_leaf(query, strategy, top_k, category, client, collection, bt)
+            key, hits = await cache.lookup_retrieval(
+                version=version, collection=collection, strategy=strategy, top_k=top_k,
+                category=category, query=query, bm25_text=bt)
+            if hits is not None:
+                return hits
+        return await load(key, query, bt)
 
     unique = list(dict.fromkeys(clauses))
     keys = {}
@@ -71,8 +96,6 @@ async def search_knowledge(
     semaphore = asyncio.Semaphore(settings.subquery_max_concurrency)
 
     if cacheable:
-        version = await cache.get_kb_version(collection)
-
         async def lookup(c):
             async with semaphore:
                 key, hits = await cache.lookup_retrieval(
@@ -92,26 +115,12 @@ async def search_knowledge(
 
     async def retrieve(c):
         async with semaphore:
-            return await cache.load_retrieval(
-                keys.get(c), lambda: _search_leaf(c, strategy, top_k, category, client, collection,
-                                                  c, precomputed_vector=vectors.get(c)))
+            return await load(keys.get(c), c, c, vectors.get(c))
 
     fetched = await _gather_cancel_on_error(retrieve(c) for c in missing)
     results.update(zip(missing, fetched))
     # 按原始子句顺序轮转，重复子句复用结果，不按完成顺序排序。
     return _merge_round_robin([results[c] for c in clauses])[:top_k]
-
-
-async def _gather_cancel_on_error(coros):
-    """gather 默认会让兄弟任务继续运行；失败或取消后先收尾再传播原异常。"""
-    tasks = [asyncio.create_task(coro) for coro in coros]
-    try:
-        return await asyncio.gather(*tasks)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        raise
 
 
 async def _search_leaf(query: str, strategy: str, top_k: int, category: str | None,
